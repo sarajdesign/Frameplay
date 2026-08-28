@@ -668,7 +668,7 @@ internal sealed class TuiApp
         if (_modelFetchStatus != null) statusText += $" [dim]| {Markup.Escape(TruncateMiddle(_modelFetchStatus, 30))}[/]";
         var statusPanel = new Panel(new Markup(statusText)).BorderColor(_isError ? Color.Red : Muted).RoundedBorder().Expand();
 
-        var dropActive = fields[_active].Contains("Drop");
+        var dropActive = !IsRunActive && _active < fields.Length && fields[_active].Contains("Drop");
         var dropValue = string.IsNullOrWhiteSpace(_state.VideoPath) ? "" : _state.VideoPath;
         var dropContent = string.IsNullOrWhiteSpace(dropValue)
             ? "[dim]Drag & drop an MP4 from Explorer onto this window[/]\n[dim]or press Enter to browse…[/]"
