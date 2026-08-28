@@ -177,8 +177,7 @@ internal sealed class TuiApp
                         break;
                     case ConsoleKey.Enter:
                         _dropBuffer = "";
-                        // Run button
-                        if (CurrentFields[_active].Contains("Run"))
+                        if (IsRunActive)
                         {
                             await ExecutePipelineAsync();
                             break;
@@ -578,6 +577,18 @@ internal sealed class TuiApp
                         Update($"Saved → {_state.Output}  ({script.Length} chars)");
                         _status = $"Success — {_state.Output}";
                         _isError = false;
+                        // Auto-open transcript.md / output in default app (Windows explorer / VS Code, etc.)
+                        try
+                        {
+                            var fullPath = Path.GetFullPath(_state.Output);
+                            var psi = new System.Diagnostics.ProcessStartInfo { FileName = fullPath, UseShellExecute = true };
+                            System.Diagnostics.Process.Start(psi);
+                            Update($"Opened {Path.GetFileName(fullPath)}");
+                        }
+                        catch (Exception ex)
+                        {
+                            Update($"Auto-open failed: {ex.Message}");
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -603,7 +614,7 @@ internal sealed class TuiApp
         if (string.IsNullOrEmpty(content)) content = "[dim]idle[/]";
         var grid = new Grid().AddColumn();
         grid.AddRow(new Markup(content));
-        grid.AddRow(new Markup($"[{( _isError ? "red" : "#E8D065")}]{Markup.Escape(lastMsg)}[/]"));
+        grid.AddRow(new Markup($"[{(_isError ? "red" : "#E8D065")}]{Markup.Escape(lastMsg)}[/]"));
         return new Panel(grid)
             .Header(" [#E8D065]frameplay[/] — run log ", Justify.Left)
             .BorderColor(Muted)
@@ -631,7 +642,7 @@ internal sealed class TuiApp
 
         try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
 
-        var header = new Panel(new Markup("[#E8D065]frameplay[/] [#938D72]— model-agnostic director's script  •  Python OpenCV + vision LLM[/]"))
+        var header = new Panel(new Markup("[#E8D065]frameplay[/] [#938D72]— model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]"))
             .BorderColor(Muted).RoundedBorder().Expand();
         var form = new Grid(); form.AddColumn(); form.AddColumn();
         var fields = CurrentFields;
