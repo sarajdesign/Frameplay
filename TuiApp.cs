@@ -45,18 +45,18 @@ internal sealed class TuiApp
         ["anthropic"] = ["claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022", "claude-3-opus-20240229"],
         ["custom"] = ["gpt-4o", "llava", "qwen2-vl", "custom-vision"],
     };
+    private static Color Accent => new Color(232, 208, 101);
+    private static Color Muted => new Color(147, 141, 114);
+    private static Color DarkBg => new Color(62, 59, 43);
 
     private string[] CurrentFields
     {
         get
         {
-            // Provider > Base URL, API Key hierarchy — hide them until provider chosen
-            // Always show: Video, FPS, Provider, Model, Output, Drop, Run
-            // Show API Key + Base URL indented under Provider (after Provider, before Model)
-            return ["Video", "FPS", "Provider", "  ↳ API Key", "  ↳ Base URL", "Model", "Output", "Drop MP4", "▶ Run"];
+            return ["Video", "FPS", "Provider", "  ↳ API Key", "  ↳ Base URL", "Model", "Output", "Drop MP4"];
         }
     }
-
+    private bool IsRunActive => _active == CurrentFields.Length;
     private bool IsSubField(int idx) => idx == 3 || idx == 4;
 
     public async Task<int> RunAsync()
@@ -147,21 +147,22 @@ internal sealed class TuiApp
                     continue;
                 }
 
+                int totalFields = CurrentFields.Length + 1; // + Run
                 switch (key.Key)
                 {
                     case ConsoleKey.Tab:
                         _dropBuffer = "";
                         _active = key.Modifiers.HasFlag(ConsoleModifiers.Shift)
-                            ? (_active - 1 + CurrentFields.Length) % CurrentFields.Length
-                            : (_active + 1) % CurrentFields.Length;
+                            ? (_active - 1 + totalFields) % totalFields
+                            : (_active + 1) % totalFields;
                         break;
                     case ConsoleKey.UpArrow:
                         _dropBuffer = "";
-                        _active = (_active - 1 + CurrentFields.Length) % CurrentFields.Length;
+                        _active = (_active - 1 + totalFields) % totalFields;
                         break;
                     case ConsoleKey.DownArrow:
                         _dropBuffer = "";
-                        _active = (_active + 1) % CurrentFields.Length;
+                        _active = (_active + 1) % totalFields;
                         break;
                     case ConsoleKey.Enter:
                         _dropBuffer = "";
@@ -552,10 +553,10 @@ internal sealed class TuiApp
         if (string.IsNullOrEmpty(content)) content = "[dim]idle[/]";
         var grid = new Grid().AddColumn();
         grid.AddRow(new Markup(content));
-        grid.AddRow(new Markup($"[{( _isError ? "red" : "cyan")}]{Markup.Escape(lastMsg)}[/]"));
+        grid.AddRow(new Markup($"[{( _isError ? "red" : "#E8D065")}]{Markup.Escape(lastMsg)}[/]"));
         return new Panel(grid)
-            .Header(" [white]frameplay[/] — run log ", Justify.Left)
-            .BorderColor(Color.Grey)
+            .Header(" [#E8D065]frameplay[/] — run log ", Justify.Left)
+            .BorderColor(Muted)
             .RoundedBorder()
             .Expand();
     }
@@ -580,8 +581,8 @@ internal sealed class TuiApp
 
         try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
 
-        var header = new Panel(new Markup("[white]frameplay[/] [dim]— model-agnostic director's script  •  Python OpenCV + vision LLM[/]"))
-            .BorderColor(Color.Grey).RoundedBorder().Expand();
+        var header = new Panel(new Markup("[#E8D065]frameplay[/] [#938D72]— model-agnostic director's script  •  Python OpenCV + vision LLM[/]"))
+            .BorderColor(Muted).RoundedBorder().Expand();
         var form = new Grid(); form.AddColumn(); form.AddColumn();
         var fields = CurrentFields;
         for (int i = 0; i < fields.Length; i++)
@@ -592,10 +593,10 @@ internal sealed class TuiApp
             var value = TruncateMiddle(rawValue, maxValueWidth);
             // Sub-fields indented
             var isSub = IsSubField(i);
-            var prefix = isActive ? "[cyan]›[/] " : "  ";
-            if (isSub) prefix = isActive ? "[cyan]  ↳ ›[/] " : "    ↳ ";
-            var labelStyle = isActive ? "[cyan]" : isSub ? "[grey dim]" : "[grey]";
-            var display = isActive ? $"[black on cyan] {Markup.Escape(value)} [/]" : $"[white]{Markup.Escape(value)}[/]";
+            var prefix = isActive ? "[#E8D065]›[/] " : "  ";
+            if (isSub) prefix = isActive ? "[#E8D065]  ↳ ›[/] " : "    ↳ ";
+            var labelStyle = isActive ? "[#E8D065]" : isSub ? "[#938D72 dim]" : "[#938D72]";
+            var display = isActive ? $"[black on #E8D065] {Markup.Escape(value)} [/]" : $"[white]{Markup.Escape(value)}[/]";
             if (string.IsNullOrWhiteSpace(value) && !isActive) display = "[dim]—[/]";
             // Run button special
             if (label.Contains("Run"))
@@ -610,12 +611,12 @@ internal sealed class TuiApp
                 form.AddRow(new Markup($"{prefix}{labelStyle}{label}[/]"), new Markup(display));
             }
         }
-        var formPanel = new Panel(form).Header(" [grey]configuration[/] ", Justify.Left).BorderColor(Color.Grey).RoundedBorder().Expand();
+        var formPanel = new Panel(form).Header(" [#938D72]configuration[/] ", Justify.Left).BorderColor(Muted).RoundedBorder().Expand();
         var statusText = _status == null
-            ? "[dim]ready — Tab/↑↓ navigate • Enter edit • Ctrl+Enter/F5 or Run button • Esc quit[/]"
-            : _isError ? $"[red]{Markup.Escape(TruncateMiddle(_status, panelWidth - 4))}[/]" : $"[green]{Markup.Escape(TruncateMiddle(_status, panelWidth - 4))}[/]";
+            ? "[#938D72]ready — Tab/↑↓ navigate • Enter edit • Ctrl+Enter/F5 or Run • Esc quit[/]"
+            : _isError ? $"[red]{Markup.Escape(TruncateMiddle(_status, panelWidth - 4))}[/]" : $"[#E8D065]{Markup.Escape(TruncateMiddle(_status, panelWidth - 4))}[/]";
         if (_modelFetchStatus != null) statusText += $" [dim]| {Markup.Escape(TruncateMiddle(_modelFetchStatus, 30))}[/]";
-        var statusPanel = new Panel(new Markup(statusText)).BorderColor(_isError ? Color.Red : Color.Grey).RoundedBorder().Expand();
+        var statusPanel = new Panel(new Markup(statusText)).BorderColor(_isError ? Color.Red : Muted).RoundedBorder().Expand();
 
         var dropActive = fields[_active].Contains("Drop");
         var dropValue = string.IsNullOrWhiteSpace(_state.VideoPath) ? "" : _state.VideoPath;
@@ -626,13 +627,23 @@ internal sealed class TuiApp
         if (!string.IsNullOrWhiteSpace(_dropBuffer) && (_dropBuffer.Contains(":") || _dropBuffer.Contains("\\") || _dropBuffer.Contains("/") || _dropBuffer.ToLowerInvariant().Contains(".mp4")))
             dropContent += $"\n[cyan]…{Markup.Escape(TruncateMiddle(_dropBuffer[^Math.Min(60, _dropBuffer.Length)..], 60))}[/]";
         var dropPanel = new Panel(new Markup(dropContent))
-            .Header($" [{(dropActive ? "cyan" : "grey")}]drop MP4[/] {(dropActive ? "[cyan]◀[/]" : "")} ", Justify.Left)
-            .BorderColor(dropActive ? Color.Cyan1 : Color.Grey)
+            .Header($" [{(dropActive ? "#E8D065" : "#938D72")}]drop MP4[/] {(dropActive ? "[#E8D065]◀[/]" : "")} ", Justify.Left)
+            .BorderColor(dropActive ? Accent : Muted)
+            .RoundedBorder()
+            .Expand();
+
+        // Run CTA — full-width own section below config
+        var runActive = IsRunActive;
+        var needsRunDeps = string.IsNullOrWhiteSpace(_state.VideoPath) || string.IsNullOrWhiteSpace(ProviderFactory.ResolveApiKey(ProviderFactory.Resolve(_state.Provider, _state.Model), _state.ApiKey));
+        var runText = needsRunDeps ? "[dim](needs Video + API Key)[/]" : "[dim](ready — Enter to generate)[/]";
+        var runPanel = new Panel(new Markup(runActive ? $"[black on #E8D065]  ▶  Run  —  generate  {Markup.Escape(_state.Output)}  [/]  {runText}" : $"[#E8D065]  ▶  Run  —  generate  {Markup.Escape(_state.Output)}[/]  {runText}"))
+            .BorderColor(runActive ? Accent : Muted)
             .RoundedBorder()
             .Expand();
 
         AnsiConsole.Write(header);
         AnsiConsole.Write(formPanel);
+        AnsiConsole.Write(runPanel);
         AnsiConsole.Write(dropPanel);
         AnsiConsole.Write(statusPanel);
         var tip = "tip: Enter on Video/Drop opens picker • drop accepts paste • Model live";
