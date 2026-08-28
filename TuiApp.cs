@@ -83,8 +83,10 @@ internal sealed class TuiApp
                 if (GetConsoleMode(hIn, out prevMode))
                 {
                     modeSaved = true;
+                    // Do NOT enable VIRTUAL_TERMINAL_INPUT — it makes arrows send \x1b[A etc.
+                    // which we then mis-capture as "[A" in drop buffer (Image 1). Keep ReadKey as ConsoleKey.
                     uint newMode = (prevMode & ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))
-                                   | ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT;
+                                   | ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS;
                     SetConsoleMode(hIn, newMode);
                 }
                 hOut = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -619,9 +621,10 @@ internal sealed class TuiApp
         var dropValue = string.IsNullOrWhiteSpace(_state.VideoPath) ? "" : _state.VideoPath;
         var dropContent = string.IsNullOrWhiteSpace(dropValue)
             ? "[dim]Drag & drop an MP4 from Explorer onto this window[/]\n[dim]or press Enter to browse…[/]"
-            : $"[white]{Markup.Escape(dropValue)}[/]\n[green]✓ ready[/] [dim]— drop another to replace • Enter to browse[/]";
-        if (!string.IsNullOrWhiteSpace(_dropBuffer))
-            dropContent += $"\n[cyan]…{Markup.Escape(_dropBuffer[^Math.Min(40, _dropBuffer.Length)..])}[/]";
+            : $"[white]{Markup.Escape(TruncateMiddle(dropValue, panelWidth - 8))}[/]\n[green]✓ ready[/] [dim]— drop another to replace • Enter to browse[/]";
+        // Only show drop buffer if it looks like a path paste, not VT noise like "[A"
+        if (!string.IsNullOrWhiteSpace(_dropBuffer) && (_dropBuffer.Contains(":") || _dropBuffer.Contains("\\") || _dropBuffer.Contains("/") || _dropBuffer.ToLowerInvariant().Contains(".mp4")))
+            dropContent += $"\n[cyan]…{Markup.Escape(TruncateMiddle(_dropBuffer[^Math.Min(60, _dropBuffer.Length)..], 60))}[/]";
         var dropPanel = new Panel(new Markup(dropContent))
             .Header($" [{(dropActive ? "cyan" : "grey")}]drop MP4[/] {(dropActive ? "[cyan]◀[/]" : "")} ", Justify.Left)
             .BorderColor(dropActive ? Color.Cyan1 : Color.Grey)
