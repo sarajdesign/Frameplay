@@ -26,25 +26,39 @@ internal sealed class TuiApp
     private readonly List<string> _log = new();
     private string _dropBuffer = "";
     private DateTime _lastDropChar = DateTime.MinValue;
+    private List<string>? _dynamicModels = null;
+    private string? _modelFetchStatus = null;
+    private int _prevWidth = 0;
+    private int _prevHeight = 0;
 
-    private readonly string[] _fields = ["Video", "FPS", "Provider", "Model", "API Key", "Base URL", "Output", "Drop MP4"];
-    private readonly string[] _providerOptions = ["auto", "gemini", "openai", "anthropic", "openrouter", "groq", "ollama"];
-    private readonly Dictionary<string, string[]> _modelsByProvider = new()
+    // Providers as requested: gemini, openai, anthropic, custom
+    private readonly string[] _providerOptions = ["gemini", "openai", "anthropic", "custom"];
+    private readonly Dictionary<string, string[]> _fallbackModels = new()
     {
-        ["gemini"] = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5-pro"],
+        ["gemini"] = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5-pro", "gemini-1.5-flash"],
         ["openai"] = ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "o1", "o1-mini"],
         ["anthropic"] = ["claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022", "claude-3-opus-20240229"],
-        ["openrouter"] = ["openrouter/auto", "anthropic/claude-3.5-sonnet", "openai/gpt-4o"],
-        ["groq"] = ["llama-3.2-90b-vision-preview", "llava-v1.5-7b"],
-        ["ollama"] = ["llava", "llava:13b", "bakllava", "qwen2-vl"],
-        ["auto"] = ["gemini-2.5-flash", "gpt-4o", "claude-3-5-sonnet-20241022", "qwen2-vl", "llava"],
+        ["custom"] = ["gpt-4o", "llava", "qwen2-vl", "custom-vision"],
     };
+
+    private string[] CurrentFields
+    {
+        get
+        {
+            // Provider > Base URL, API Key hierarchy — hide them until provider chosen
+            // Always show: Video, FPS, Provider, Model, Output, Drop, Run
+            // Show API Key + Base URL indented under Provider (after Provider, before Model)
+            return ["Video", "FPS", "Provider", "  ↳ API Key", "  ↳ Base URL", "Model", "Output", "Drop MP4", "▶ Run"];
+        }
+    }
+
+    private bool IsSubField(int idx) => idx == 3 || idx == 4;
 
     public async Task<int> RunAsync()
     {
         _state.Output = "scene_context.md";
         _state.Fps = 15;
-        _state.Provider = "auto";
+        _state.Provider = "gemini";
         _state.Model = "gemini-2.5-flash";
 
         var prevCursorVisible = Console.CursorVisible;
@@ -72,13 +86,40 @@ internal sealed class TuiApp
         Console.CursorVisible = false;
         Console.TreatControlCAsInput = true;
         EnterAltBuffer();
+        _prevWidth = Console.WindowWidth;
+        _prevHeight = Console.WindowHeight;
         try
         {
             while (true)
             {
                 Render();
 
-                var key = Console.ReadKey(intercept: true);
+                // Responsive: poll for resize or key with timeout
+                ConsoleKeyInfo key = default;
+                bool hasKey = false;
+                var deadline = DateTime.Now.AddMilliseconds(150);
+                while (DateTime.Now < deadline)
+                {
+                    if (Console.KeyAvailable)
+                    {
+                        key = Console.ReadKey(intercept: true);
+                        hasKey = true;
+                        break;
+                    }
+                    // Check resize
+                    if (Console.WindowWidth != _prevWidth || Console.WindowHeight != _prevHeight)
+                    {
+                        _prevWidth = Console.WindowWidth;
+                        _prevHeight = Console.WindowHeight;
+                        Render();
+                    }
+                    Thread.Sleep(30);
+                }
+                if (!hasKey)
+                {
+                    // Timeout — loop to re-check resize, no beep
+                    continue;
+                }
 
                 if (key.Key == ConsoleKey.Escape)
                     return 0;
@@ -95,19 +136,25 @@ internal sealed class TuiApp
                     case ConsoleKey.Tab:
                         _dropBuffer = "";
                         _active = key.Modifiers.HasFlag(ConsoleModifiers.Shift)
-                            ? (_active - 1 + _fields.Length) % _fields.Length
-                            : (_active + 1) % _fields.Length;
+                            ? (_active - 1 + CurrentFields.Length) % CurrentFields.Length
+                            : (_active + 1) % CurrentFields.Length;
                         break;
                     case ConsoleKey.UpArrow:
                         _dropBuffer = "";
-                        _active = (_active - 1 + _fields.Length) % _fields.Length;
+                        _active = (_active - 1 + CurrentFields.Length) % CurrentFields.Length;
                         break;
                     case ConsoleKey.DownArrow:
                         _dropBuffer = "";
-                        _active = (_active + 1) % _fields.Length;
+                        _active = (_active + 1) % CurrentFields.Length;
                         break;
                     case ConsoleKey.Enter:
                         _dropBuffer = "";
+                        // Run button
+                        if (CurrentFields[_active].Contains("Run"))
+                        {
+                            await ExecutePipelineAsync();
+                            break;
+                        }
                         LeaveAltBuffer();
                         Console.CursorVisible = true;
                         await EditFieldAsync(_active);
@@ -123,7 +170,6 @@ internal sealed class TuiApp
                             if ((DateTime.Now - _lastDropChar).TotalSeconds > 2) _dropBuffer = "";
                             _lastDropChar = DateTime.Now;
                             _dropBuffer += key.KeyChar;
-
                             var candidate = ExtractMp4Path(_dropBuffer);
                             if (candidate != null && File.Exists(candidate))
                             {
@@ -133,9 +179,7 @@ internal sealed class TuiApp
                                 _dropBuffer = "";
                             }
                             else if (_dropBuffer.Length > 300)
-                            {
                                 _dropBuffer = _dropBuffer[^300..];
-                            }
                         }
                         break;
                 }
@@ -155,24 +199,16 @@ internal sealed class TuiApp
     {
         s = s.Trim();
         var trimmed = s.Trim('"').Trim('\'').Trim();
-        // Direct file exists check first
         if (File.Exists(trimmed) && trimmed.ToLowerInvariant().EndsWith(".mp4")) return trimmed;
         var lower = trimmed.ToLowerInvariant();
         var idx = lower.LastIndexOf(".mp4");
         if (idx < 0) return null;
-        // Find opening quote if present
         int start = trimmed.LastIndexOf('"', idx);
         if (start < 0) start = trimmed.LastIndexOf('\'', idx);
-        if (start < 0)
-        {
-            // Find start of path (look for space before drive letter)
-            int spaceIdx = trimmed.LastIndexOf(' ', idx);
-            start = spaceIdx >= 0 ? spaceIdx : 0;
-        }
-        else start++;
+        if (start < 0) start = trimmed.LastIndexOf(' ', idx);
+        if (start < 0) start = 0; else start++;
         var candidate = trimmed[start..(idx + 4)].Trim().Trim('"').Trim('\'');
         if (File.Exists(candidate)) return candidate;
-        // Try without leading quote handling
         var lastSpace = trimmed.LastIndexOf(' ', idx);
         if (lastSpace >= 0)
         {
@@ -224,169 +260,189 @@ internal sealed class TuiApp
 
     private async Task EditFieldAsync(int idx)
     {
+        var fieldName = CurrentFields[idx];
         AnsiConsole.Clear();
         try
         {
-            switch (idx)
+            if (fieldName == "Video")
             {
-                case 0:
+                var picked = BrowseMp4Dialog();
+                if (!string.IsNullOrWhiteSpace(picked))
                 {
-                    var choice = AnsiConsole.Prompt(
-                        new SelectionPrompt<string>()
-                            .Title("Video source — [dim]Enter path or browse[/]")
-                            .AddChoices(new[] { "Browse… (file explorer)", "Type / paste path" })
-                            .HighlightStyle(new Style(Color.Cyan1)));
-                    if (choice.StartsWith("Browse"))
+                    _state.VideoPath = picked;
+                    _status = $"Selected: {Path.GetFileName(picked)}";
+                    _isError = false;
+                }
+                else
+                {
+                    var path = PromptText("Video path", _state.VideoPath ?? "", "e.g. ./prototype.mp4 — tip: drop zone also accepts Explorer");
+                    if (path != null) _state.VideoPath = path.Trim().Trim('"');
+                    if (!string.IsNullOrWhiteSpace(_state.VideoPath) && File.Exists(_state.VideoPath))
                     {
-                        var picked = BrowseMp4Dialog();
-                        if (!string.IsNullOrWhiteSpace(picked))
+                        _status = $"Video set: {Path.GetFileName(_state.VideoPath)}";
+                        _isError = false;
+                    }
+                }
+            }
+            else if (fieldName.Contains("FPS"))
+            {
+                var fpsStr = PromptText("FPS (1-60)", _state.Fps.ToString(), "e.g. 15");
+                if (int.TryParse(fpsStr, out var fps) && fps is >= 1 and <= 60)
+                {
+                    _state.Fps = fps;
+                    _status = $"FPS set to {fps}";
+                    _isError = false;
+                }
+                else if (fpsStr != null) { _status = "FPS must be 1-60"; _isError = true; }
+            }
+            else if (fieldName == "Provider")
+            {
+                var p = AnsiConsole.Prompt(
+                    new SelectionPrompt<string>()
+                        .Title("Select [cyan]provider[/]")
+                        .AddChoices(_providerOptions)
+                        .HighlightStyle(new Style(Color.Cyan1)));
+                _state.Provider = p;
+                // Reset model to first of new provider's fallback until dynamic fetch
+                if (_fallbackModels.TryGetValue(p, out var arr) && !arr.Contains(_state.Model))
+                    _state.Model = arr[0];
+                _dynamicModels = null;
+                _modelFetchStatus = null;
+                _status = $"Provider set to {p} — configure API Key / Base URL below";
+                _isError = false;
+            }
+            else if (fieldName.Contains("API Key"))
+            {
+                var k = AnsiConsole.Prompt(
+                    new TextPrompt<string>("API key (leave empty to use env)")
+                        .PromptStyle("grey")
+                        .AllowEmpty()
+                        .Secret());
+                if (string.IsNullOrWhiteSpace(k))
+                {
+                    _state.ApiKey = null;
+                    _status = "API key cleared — using env";
+                    _isError = false;
+                }
+                else
+                {
+                    _state.ApiKey = k.Trim();
+                    var shown = _state.ApiKey.Length <= 4 ? _state.ApiKey : _state.ApiKey[..4] + new string('*', Math.Min(12, _state.ApiKey.Length - 4));
+                    _status = $"API key saved {shown} ({_state.ApiKey.Length} chars) — validating…";
+                    _isError = false;
+                    // Validate immediately
+                    var (ok, msg, models) = await ProviderFactory.ValidateAndListModelsAsync(_state.Provider, _state.ApiKey, _state.BaseUrl);
+                    if (ok)
+                    {
+                        _status = msg;
+                        _isError = false;
+                        if (models != null && models.Count > 0)
                         {
-                            _state.VideoPath = picked;
-                            _status = $"Selected: {Path.GetFileName(picked)}";
+                            _dynamicModels = models;
+                            _modelFetchStatus = $"{models.Count} models loaded";
+                        }
+                    }
+                    else
+                    {
+                        _status = $"API check failed: {msg}";
+                        _isError = true;
+                    }
+                }
+            }
+            else if (fieldName.Contains("Base URL"))
+            {
+                var u = PromptText("Base URL (empty = default)", _state.BaseUrl ?? "", "e.g. http://localhost:11434 (custom) or https://api.openai.com");
+                _state.BaseUrl = string.IsNullOrWhiteSpace(u) ? null : u.Trim();
+                _status = string.IsNullOrWhiteSpace(_state.BaseUrl) ? "Base URL cleared (default)" : $"Base URL set to {_state.BaseUrl}";
+                _isError = false;
+                _dynamicModels = null;
+            }
+            else if (fieldName == "Model")
+            {
+                // Dynamic fetch if we have a key
+                var key = ProviderFactory.ResolveApiKey(ProviderFactory.Resolve(_state.Provider, _state.Model), _state.ApiKey);
+                List<string>? models = _dynamicModels;
+                if (models == null && !string.IsNullOrWhiteSpace(key))
+                {
+                    AnsiConsole.MarkupLine("[dim]Fetching models from API…[/]");
+                    var (ok, msg, fetched) = await ProviderFactory.ValidateAndListModelsAsync(_state.Provider, key!, _state.BaseUrl);
+                    if (ok && fetched != null && fetched.Count > 0)
+                    {
+                        models = fetched;
+                        _dynamicModels = models;
+                        _modelFetchStatus = msg;
+                    }
+                    else
+                    {
+                        _modelFetchStatus = ok ? msg : $"fetch failed: {msg} — using fallback";
+                    }
+                }
+                IEnumerable<string> fallbackChoices = _fallbackModels.TryGetValue(_state.Provider, out var arr) ? arr : _fallbackModels["custom"];
+                IEnumerable<string> choices = models ?? fallbackChoices;
+                var all = choices.Concat(new[] { "<custom>" }).ToArray();
+                var sel = AnsiConsole.Prompt(
+                    new SelectionPrompt<string>()
+                        .Title($"Select [cyan]model[/] for [grey]{_state.Provider}[/] {(models != null ? "[green]● live[/]" : "[dim]fallback[/]")}")
+                        .AddChoices(all)
+                        .HighlightStyle(new Style(Color.Cyan1)));
+                if (sel == "<custom>")
+                {
+                    var custom = PromptText("Custom model id", _state.Model, "e.g. my-vision-model");
+                    if (!string.IsNullOrWhiteSpace(custom)) _state.Model = custom.Trim();
+                }
+                else _state.Model = sel;
+                _status = $"Model set to {_state.Model} {(models != null ? "(from API)" : "")}";
+                _isError = false;
+            }
+            else if (fieldName == "Output")
+            {
+                var o = PromptText("Output file", _state.Output, "e.g. scene_context.md");
+                if (!string.IsNullOrWhiteSpace(o))
+                {
+                    _state.Output = o.Trim();
+                    _status = $"Output set to {_state.Output}";
+                    _isError = false;
+                }
+            }
+            else if (fieldName.Contains("Drop MP4"))
+            {
+                var picked = BrowseMp4Dialog();
+                if (!string.IsNullOrWhiteSpace(picked))
+                {
+                    _state.VideoPath = picked;
+                    _status = $"Dropped: {Path.GetFileName(picked)}";
+                    _isError = false;
+                }
+                else
+                {
+                    AnsiConsole.MarkupLine("[dim]Browse cancelled — you can type path below.[/]");
+                    var path = PromptText("MP4 path", _state.VideoPath ?? "", "C:\\Videos\\prototype.mp4");
+                    if (!string.IsNullOrWhiteSpace(path))
+                    {
+                        var trimmed = path.Trim().Trim('"');
+                        if (File.Exists(trimmed))
+                        {
+                            _state.VideoPath = trimmed;
+                            _status = $"Video set: {Path.GetFileName(trimmed)}";
                             _isError = false;
                         }
                         else
                         {
-                            _status = "Browse cancelled";
-                            _isError = false;
+                            _status = $"File not found: {trimmed}";
+                            _isError = true;
                         }
                     }
-                    else
-                    {
-                        var path = PromptText("Video path", _state.VideoPath ?? "", "e.g. ./prototype.mp4 — tip: drag MP4 here, then Enter");
-                        if (path != null) _state.VideoPath = path.Trim().Trim('"');
-                        if (!string.IsNullOrWhiteSpace(_state.VideoPath) && File.Exists(_state.VideoPath))
-                        {
-                            _status = $"Video set: {Path.GetFileName(_state.VideoPath)}";
-                            _isError = false;
-                        }
-                    }
-                    break;
                 }
-                case 1:
-                {
-                    var fpsStr = PromptText("FPS (1-60)", _state.Fps.ToString(), "e.g. 15");
-                    if (int.TryParse(fpsStr, out var fps) && fps is >= 1 and <= 60)
-                    {
-                        _state.Fps = fps;
-                        _status = $"FPS set to {fps}";
-                        _isError = false;
-                    }
-                    else if (fpsStr != null) { _status = "FPS must be 1-60"; _isError = true; }
-                    break;
-                }
-                case 2:
-                {
-                    var p = AnsiConsole.Prompt(
-                        new SelectionPrompt<string>()
-                            .Title("Select [cyan]provider[/] (auto = detect from model)")
-                            .AddChoices(_providerOptions)
-                            .HighlightStyle(new Style(Color.Cyan1)));
-                    _state.Provider = p;
-                    if (_state.Provider != "auto" && !_modelsByProvider[_state.Provider].Contains(_state.Model))
-                        _state.Model = _modelsByProvider[_state.Provider][0];
-                    _status = $"Provider set to {p}";
-                    _isError = false;
-                    break;
-                }
-                case 3:
-                {
-                    var provKey = _state.Provider == "auto" ? "auto" : _state.Provider;
-                    var choices = _modelsByProvider.TryGetValue(provKey, out var arr) ? arr : _modelsByProvider["auto"];
-                    var all = choices.Concat(["<custom>"]).ToArray();
-                    var sel = AnsiConsole.Prompt(
-                        new SelectionPrompt<string>()
-                            .Title($"Select [cyan]model[/] for [grey]{_state.Provider}[/]")
-                            .AddChoices(all)
-                            .HighlightStyle(new Style(Color.Cyan1)));
-                    if (sel == "<custom>")
-                    {
-                        var custom = PromptText("Custom model id", _state.Model, "e.g. my-vision-model");
-                        if (!string.IsNullOrWhiteSpace(custom)) _state.Model = custom.Trim();
-                    }
-                    else _state.Model = sel;
-                    _status = $"Model set to {_state.Model}";
-                    _isError = false;
-                    break;
-                }
-                case 4:
-                {
-                    var k = AnsiConsole.Prompt(
-                        new TextPrompt<string>("API key (leave empty to use env)")
-                            .PromptStyle("grey")
-                            .AllowEmpty()
-                            .Secret());
-                    if (string.IsNullOrWhiteSpace(k))
-                    {
-                        _state.ApiKey = null;
-                        _status = "API key cleared — using env";
-                        _isError = false;
-                    }
-                    else
-                    {
-                        _state.ApiKey = k.Trim();
-                        _status = $"API key saved {new string('•', Math.Min(8, _state.ApiKey.Length))} ({_state.ApiKey.Length} chars)";
-                        _isError = false;
-                    }
-                    break;
-                }
-                case 5:
-                {
-                    var u = PromptText("Base URL (empty = default)", _state.BaseUrl ?? "", "e.g. http://localhost:11434");
-                    _state.BaseUrl = string.IsNullOrWhiteSpace(u) ? null : u.Trim();
-                    _status = string.IsNullOrWhiteSpace(_state.BaseUrl) ? "Base URL cleared (default)" : $"Base URL set to {_state.BaseUrl}";
-                    _isError = false;
-                    break;
-                }
-                case 6:
-                {
-                    var o = PromptText("Output file", _state.Output, "e.g. scene_context.md");
-                    if (!string.IsNullOrWhiteSpace(o))
-                    {
-                        _state.Output = o.Trim();
-                        _status = $"Output set to {_state.Output}";
-                        _isError = false;
-                    }
-                    break;
-                }
-                case 7: // Drop MP4 — explicit browse
-                {
-                    var picked = BrowseMp4Dialog();
-                    if (!string.IsNullOrWhiteSpace(picked))
-                    {
-                        _state.VideoPath = picked;
-                        _status = $"Dropped: {Path.GetFileName(picked)}";
-                        _isError = false;
-                    }
-                    else
-                    {
-                        AnsiConsole.MarkupLine("[dim]Browse cancelled — you can also drag an MP4 onto the window and it will auto-fill.[/]");
-                        var path = PromptText("MP4 path", _state.VideoPath ?? "", "C:\\Videos\\prototype.mp4");
-                        if (!string.IsNullOrWhiteSpace(path))
-                        {
-                            var trimmed = path.Trim().Trim('"');
-                            if (File.Exists(trimmed))
-                            {
-                                _state.VideoPath = trimmed;
-                                _status = $"Video set: {Path.GetFileName(trimmed)}";
-                                _isError = false;
-                            }
-                            else
-                            {
-                                _status = $"File not found: {trimmed}";
-                                _isError = true;
-                            }
-                        }
-                    }
-                    break;
-                }
+            }
+            else if (fieldName.Contains("Run"))
+            {
+                await ExecutePipelineAsync();
             }
         }
         finally
         {
             AnsiConsole.Clear();
         }
-        await Task.CompletedTask;
     }
 
     private static string? PromptText(string label, string current, string placeholder)
@@ -406,13 +462,13 @@ internal sealed class TuiApp
 
         if (string.IsNullOrWhiteSpace(_state.VideoPath) || !File.Exists(_state.VideoPath))
         {
-            _status = $"Video not found: {_state.VideoPath}";
+            _status = $"Video not found: {_state.VideoPath} — set Video or Drop MP4 first";
             _isError = true;
             return;
         }
 
         IVisionProvider provider;
-        try { provider = ProviderFactory.Resolve(_state.Provider == "auto" ? null : _state.Provider, _state.Model); }
+        try { provider = ProviderFactory.Resolve(_state.Provider, _state.Model); }
         catch (Exception ex) { _status = ex.Message; _isError = true; return; }
 
         var key = ProviderFactory.ResolveApiKey(provider, _state.ApiKey);
@@ -421,7 +477,7 @@ internal sealed class TuiApp
             _status = $"{provider.Name} needs key — set {string.Join("/", provider.SupportedEnvVars)} or fill API Key";
             _isError = true;
             if (_state.BaseUrl?.Contains("localhost") == true)
-                _log.Add("hint: for ollama use --api-key ollama");
+                _log.Add("hint: for custom local use --api-key any");
             return;
         }
 
@@ -491,24 +547,40 @@ internal sealed class TuiApp
         var header = new Panel(new Markup("[white]frameplay[/] [dim]— model-agnostic director's script  •  Python OpenCV + vision LLM[/]"))
             .BorderColor(Color.Grey).RoundedBorder().Expand();
         var form = new Grid(); form.AddColumn(); form.AddColumn();
-        for (int i = 0; i < _fields.Length; i++)
+        var fields = CurrentFields;
+        for (int i = 0; i < fields.Length; i++)
         {
             var isActive = i == _active;
-            var label = _fields[i];
+            var label = fields[i];
             var value = GetFieldValue(i);
+            // Sub-fields indented
+            var isSub = IsSubField(i);
+            var prefix = isActive ? "[cyan]›[/] " : "  ";
+            if (isSub) prefix = isActive ? "[cyan]  ↳ ›[/] " : "    ↳ ";
+            var labelStyle = isActive ? "[cyan]" : isSub ? "[grey dim]" : "[grey]";
             var display = isActive ? $"[black on cyan] {Markup.Escape(value)} [/]" : $"[white]{Markup.Escape(value)}[/]";
             if (string.IsNullOrWhiteSpace(value) && !isActive) display = "[dim]—[/]";
-            var prefix = isActive ? "[cyan]›[/] " : "  ";
-            var labelStyle = isActive ? "[cyan]" : "[grey]";
-            form.AddRow(new Markup($"{prefix}{labelStyle}{label}[/]"), new Markup(display));
+            // Run button special
+            if (label.Contains("Run"))
+            {
+                var runLabel = isActive ? "[black on green] ▶ Run — generate scene_context.md [/]" : "[green]▶ Run[/]";
+                var runValue = string.IsNullOrWhiteSpace(_state.VideoPath) || string.IsNullOrWhiteSpace(ProviderFactory.ResolveApiKey(ProviderFactory.Resolve(_state.Provider, _state.Model), _state.ApiKey))
+                    ? "[dim](needs Video + API Key)[/]" : "[dim](ready)[/]";
+                form.AddRow(new Markup($"{prefix}{runLabel}"), new Markup(runValue));
+            }
+            else
+            {
+                form.AddRow(new Markup($"{prefix}{labelStyle}{label}[/]"), new Markup(display));
+            }
         }
         var formPanel = new Panel(form).Header(" [grey]configuration[/] ", Justify.Left).BorderColor(Color.Grey).RoundedBorder().Expand();
         var statusText = _status == null
-            ? "[dim]ready — Tab/↑↓ navigate • Enter edit • Ctrl+Enter/F5 run • Esc quit[/]"
+            ? "[dim]ready — Tab/↑↓ navigate • Enter edit • Ctrl+Enter/F5 or Run button • Esc quit[/]"
             : _isError ? $"[red]{Markup.Escape(_status)}[/]" : $"[green]{Markup.Escape(_status)}[/]";
+        if (_modelFetchStatus != null) statusText += $" [dim]| {_modelFetchStatus}[/]";
         var statusPanel = new Panel(new Markup(statusText)).BorderColor(_isError ? Color.Red : Color.Grey).RoundedBorder().Expand();
 
-        var dropActive = _active == 7;
+        var dropActive = fields[_active].Contains("Drop");
         var dropValue = string.IsNullOrWhiteSpace(_state.VideoPath) ? "" : _state.VideoPath;
         var dropContent = string.IsNullOrWhiteSpace(dropValue)
             ? "[dim]Drag & drop an MP4 from Explorer onto this window[/]\n[dim]or press Enter to browse…[/]"
@@ -525,30 +597,38 @@ internal sealed class TuiApp
         AnsiConsole.Write(formPanel);
         AnsiConsole.Write(dropPanel);
         AnsiConsole.Write(statusPanel);
-        AnsiConsole.MarkupLine("[dim]  tip: Enter on Video or Drop MP4 opens file explorer • drop zone also pastes quoted path[/]");
+        AnsiConsole.MarkupLine("[dim]  tip: Video/Drop MP4 opens Explorer picker • drop zone also accepts paste • Model fetched live from API[/]");
         if (_log.Count > 0) AnsiConsole.Write(BuildLivePanel(_log.Last()));
 
         try { Console.Write("\x1b[J"); } catch { }
     }
 
-    private string GetFieldValue(int idx) => idx switch
+    private string GetFieldValue(int idx)
     {
-        0 => string.IsNullOrWhiteSpace(_state.VideoPath) ? "" : _state.VideoPath,
-        1 => _state.Fps.ToString(),
-        2 => _state.Provider,
-        3 => _state.Model,
-        4 => string.IsNullOrWhiteSpace(_state.ApiKey) ? $"env:{ProbeEnvKey()}" : new string('•', Math.Min(12, _state.ApiKey.Length)),
-        5 => _state.BaseUrl ?? "",
-        6 => _state.Output,
-        7 => string.IsNullOrWhiteSpace(_state.VideoPath) ? "— drop here" : "✓ " + Path.GetFileName(_state.VideoPath),
-        _ => ""
-    };
+        var field = CurrentFields[idx];
+        if (field == "Video") return string.IsNullOrWhiteSpace(_state.VideoPath) ? "" : _state.VideoPath;
+        if (field.Contains("FPS")) return _state.Fps.ToString();
+        if (field == "Provider") return _state.Provider;
+        if (field.Contains("API Key"))
+        {
+            var key = _state.ApiKey ?? ProviderFactory.ResolveApiKey(ProviderFactory.Resolve(_state.Provider, _state.Model), null);
+            if (string.IsNullOrWhiteSpace(key)) return $"env:{ProbeEnvKey()}";
+            if (key.Length <= 4) return new string('*', key.Length);
+            return key[..4] + new string('*', Math.Min(12, key.Length - 4)) + $" ({key.Length} chars)";
+        }
+        if (field.Contains("Base URL")) return _state.BaseUrl ?? "";
+        if (field == "Model") return _state.Model;
+        if (field == "Output") return _state.Output;
+        if (field.Contains("Drop MP4")) return string.IsNullOrWhiteSpace(_state.VideoPath) ? "— drop here" : "✓ " + Path.GetFileName(_state.VideoPath);
+        if (field.Contains("Run")) return "";
+        return "";
+    }
 
     private string ProbeEnvKey()
     {
         try
         {
-            var prov = ProviderFactory.Resolve(_state.Provider == "auto" ? null : _state.Provider, _state.Model);
+            var prov = ProviderFactory.Resolve(_state.Provider, _state.Model);
             var k = ProviderFactory.ResolveApiKey(prov, _state.ApiKey);
             return k == null ? "not set" : "set";
         }
@@ -559,7 +639,7 @@ internal sealed class TuiApp
     {
         public string? VideoPath { get; set; }
         public int Fps { get; set; } = 15;
-        public string Provider { get; set; } = "auto";
+        public string Provider { get; set; } = "gemini";
         public string Model { get; set; } = "gemini-2.5-flash";
         public string? ApiKey { get; set; }
         public string? BaseUrl { get; set; }
