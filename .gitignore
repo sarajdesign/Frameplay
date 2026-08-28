@@ -1,0 +1,28 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+*.egg-info/
+
+# Node / TS addon
+tui/node_modules/
+tui/dist/
+tui/*.tsbuildinfo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local env / output
+scene_context.md
+*.mp4
+*.log
