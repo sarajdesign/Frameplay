@@ -758,7 +758,7 @@ internal sealed class TuiApp
 
         var headerContent = artLines.Length == 1 && artLines[0] == "FRAMEPLAY"
             ? $"[#E8D065]FRAMEPLAY[/] [#938D72]— model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]"
-            : string.Join("\n", artLines.Select(l => $"[#E8D065]{Markup.Escape(l.TrimEnd())}[/]")) + $"\n[#938D72]model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]";
+            : string.Join("\n", artLines.Select(l => $"[#E8D065]{Markup.Escape(l.TrimEnd())}[/]")) + $"\n\n[#938D72]model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]";
         var header = new Panel(new Markup(headerContent))
             .BorderColor(Muted).RoundedBorder().Expand();
         var form = new Grid(); form.AddColumn(); form.AddColumn();
