@@ -1,20 +1,31 @@
+using System.Runtime.InteropServices;
 using Spectre.Console;
 using Frameplay.Providers;
 
 namespace Frameplay;
 
-/// <summary>
-/// Opencode/Claude-inspired TUI — proper alternate-screen, in-place render, no bell.
-/// </summary>
 internal sealed class TuiApp
 {
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+    const int STD_INPUT_HANDLE = -10;
+    const uint ENABLE_PROCESSED_INPUT = 0x0001;
+    const uint ENABLE_LINE_INPUT = 0x0002;
+    const uint ENABLE_ECHO_INPUT = 0x0004;
+    const uint ENABLE_WINDOW_INPUT = 0x0008;
+    const uint ENABLE_MOUSE_INPUT = 0x0010;
+    const uint ENABLE_EXTENDED_FLAGS = 0x0080;
+
     private readonly TuiState _state = new();
     private int _active = 0;
     private string? _status = null;
     private bool _isError = false;
     private readonly List<string> _log = new();
+    private string _dropBuffer = "";
+    private DateTime _lastDropChar = DateTime.MinValue;
 
-    private readonly string[] _fields = ["Video", "FPS", "Provider", "Model", "API Key", "Base URL", "Output"];
+    private readonly string[] _fields = ["Video", "FPS", "Provider", "Model", "API Key", "Base URL", "Output", "Drop MP4"];
     private readonly string[] _providerOptions = ["auto", "gemini", "openai", "anthropic", "openrouter", "groq", "ollama"];
     private readonly Dictionary<string, string[]> _modelsByProvider = new()
     {
@@ -36,6 +47,27 @@ internal sealed class TuiApp
 
         var prevCursorVisible = Console.CursorVisible;
         var prevTreatCtrlC = Console.TreatControlCAsInput;
+        uint prevMode = 0;
+        IntPtr hIn = IntPtr.Zero;
+        bool modeSaved = false;
+
+        // Disable Windows console beep — processed input causes \a on Tab/arrows when not handled
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                hIn = GetStdHandle(STD_INPUT_HANDLE);
+                if (GetConsoleMode(hIn, out prevMode))
+                {
+                    modeSaved = true;
+                    uint newMode = (prevMode & ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))
+                                   | ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS;
+                    SetConsoleMode(hIn, newMode);
+                }
+            }
+            catch { }
+        }
+
         Console.CursorVisible = false;
         Console.TreatControlCAsInput = true;
         EnterAltBuffer();
@@ -52,6 +84,7 @@ internal sealed class TuiApp
 
                 if (key is { Key: ConsoleKey.Enter, Modifiers: ConsoleModifiers.Control } or { Key: ConsoleKey.F5 })
                 {
+                    _dropBuffer = "";
                     await ExecutePipelineAsync();
                     continue;
                 }
@@ -59,25 +92,55 @@ internal sealed class TuiApp
                 switch (key.Key)
                 {
                     case ConsoleKey.Tab:
+                        _dropBuffer = "";
                         _active = key.Modifiers.HasFlag(ConsoleModifiers.Shift)
                             ? (_active - 1 + _fields.Length) % _fields.Length
                             : (_active + 1) % _fields.Length;
                         break;
                     case ConsoleKey.UpArrow:
+                        _dropBuffer = "";
                         _active = (_active - 1 + _fields.Length) % _fields.Length;
                         break;
                     case ConsoleKey.DownArrow:
+                        _dropBuffer = "";
                         _active = (_active + 1) % _fields.Length;
                         break;
                     case ConsoleKey.Enter:
+                        _dropBuffer = "";
                         LeaveAltBuffer();
                         Console.CursorVisible = true;
                         await EditFieldAsync(_active);
                         Console.CursorVisible = false;
                         EnterAltBuffer();
                         break;
+                    case ConsoleKey.Backspace:
+                        if (_dropBuffer.Length > 0) _dropBuffer = _dropBuffer[..^1];
+                        break;
                     default:
-                        // swallow all other keys silently — no beep, no spam beyond the single Render() at loop top
+                        // Drag-drop / paste handling — Windows Terminal pastes dropped file path as keystrokes
+                        // Accumulate printable chars; if buffer looks like an mp4 path that exists, adopt it
+                        if (key.KeyChar != '\0' && !char.IsControl(key.KeyChar))
+                        {
+                            // Reset buffer if too old (2s gap)
+                            if ((DateTime.Now - _lastDropChar).TotalSeconds > 2) _dropBuffer = "";
+                            _lastDropChar = DateTime.Now;
+                            _dropBuffer += key.KeyChar;
+
+                            // Try to extract quoted or unquoted mp4 path from buffer
+                            var candidate = ExtractMp4Path(_dropBuffer);
+                            if (candidate != null && File.Exists(candidate))
+                            {
+                                _state.VideoPath = candidate;
+                                _status = $"Dropped: {candidate}";
+                                _isError = false;
+                                _dropBuffer = "";
+                            }
+                            else if (_dropBuffer.Length > 260) // avoid unbounded growth
+                            {
+                                _dropBuffer = _dropBuffer[^260..];
+                            }
+                        }
+                        // Swallow all other keys silently — no bell
                         break;
                 }
             }
@@ -87,8 +150,29 @@ internal sealed class TuiApp
             LeaveAltBuffer();
             Console.CursorVisible = prevCursorVisible;
             Console.TreatControlCAsInput = prevTreatCtrlC;
+            if (modeSaved) try { SetConsoleMode(hIn, prevMode); } catch { }
             Console.WriteLine();
         }
+    }
+
+    private static string? ExtractMp4Path(string s)
+    {
+        s = s.Trim();
+        // Remove surrounding quotes added by Explorer drop
+        var trimmed = s.Trim('"').Trim('\'');
+        // If contains mp4, extract longest substring ending with .mp4
+        var lower = trimmed.ToLowerInvariant();
+        var idx = lower.LastIndexOf(".mp4");
+        if (idx < 0) return null;
+        // Find start — look backwards for quote or start
+        int start = trimmed.LastIndexOf('"', idx);
+        if (start < 0) start = trimmed.LastIndexOf('\'', idx);
+        if (start < 0) start = 0; else start++;
+        var candidate = trimmed[start..(idx + 4)].Trim().Trim('"').Trim('\'');
+        // Also try whole trimmed if it is a path
+        if (File.Exists(trimmed)) return trimmed;
+        if (File.Exists(candidate)) return candidate;
+        return null;
     }
 
     private static void EnterAltBuffer()
@@ -113,7 +197,7 @@ internal sealed class TuiApp
             {
                 case 0:
                 {
-                    var path = PromptText("Video path", _state.VideoPath ?? "", "e.g. ./prototype.mp4");
+                    var path = PromptText("Video path", _state.VideoPath ?? "", "e.g. ./prototype.mp4 — tip: drag MP4 from Explorer");
                     if (path != null) _state.VideoPath = path.Trim().Trim('"');
                     break;
                 }
@@ -174,6 +258,14 @@ internal sealed class TuiApp
                 {
                     var o = PromptText("Output file", _state.Output, "e.g. scene_context.md");
                     if (!string.IsNullOrWhiteSpace(o)) _state.Output = o.Trim();
+                    break;
+                }
+                case 7: // Drop MP4
+                {
+                    AnsiConsole.MarkupLine("[cyan]Drop MP4[/] — drag a .mp4 from Explorer onto this window, then press Enter");
+                    AnsiConsole.MarkupLine("[dim]Or type/paste path. Explorer drop pastes quoted path automatically.[/]");
+                    var path = PromptText("MP4 path", _state.VideoPath ?? "", "C:\\Videos\\prototype.mp4");
+                    if (path != null) _state.VideoPath = path.Trim().Trim('"');
                     break;
                 }
             }
@@ -282,7 +374,6 @@ internal sealed class TuiApp
 
     private void Render()
     {
-        // In-place: home + panels + erase tail — no scroll, no flicker
         try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
 
         var header = new Panel(new Markup("[white]frameplay[/] [dim]— model-agnostic director's script  •  Python OpenCV + vision LLM[/]"))
@@ -305,13 +396,27 @@ internal sealed class TuiApp
             : _isError ? $"[red]{Markup.Escape(_status)}[/]" : $"[green]{Markup.Escape(_status)}[/]";
         var statusPanel = new Panel(new Markup(statusText)).BorderColor(_isError ? Color.Red : Color.Grey).RoundedBorder().Expand();
 
+        // Drop zone — open section below config
+        var dropActive = _active == 7;
+        var dropValue = string.IsNullOrWhiteSpace(_state.VideoPath) ? "" : _state.VideoPath;
+        var dropContent = string.IsNullOrWhiteSpace(dropValue)
+            ? "[dim]Drag & drop an MP4 from Explorer onto this window[/]\n[dim]or press Enter to browse…[/]"
+            : $"[white]{Markup.Escape(dropValue)}[/]\n[green]✓ ready[/] [dim]— drop another to replace[/]";
+        if (!string.IsNullOrWhiteSpace(_dropBuffer))
+            dropContent += $"\n[cyan]…{Markup.Escape(_dropBuffer[^Math.Min(40, _dropBuffer.Length)..])}[/]";
+        var dropPanel = new Panel(new Markup(dropContent))
+            .Header($" [{(dropActive ? "cyan" : "grey")}]drop MP4[/] {(dropActive ? "[cyan]◀[/]" : "")} ", Justify.Left)
+            .BorderColor(dropActive ? Color.Cyan1 : Color.Grey)
+            .RoundedBorder()
+            .Expand();
+
         AnsiConsole.Write(header);
         AnsiConsole.Write(formPanel);
+        AnsiConsole.Write(dropPanel);
         AnsiConsole.Write(statusPanel);
-        AnsiConsole.MarkupLine("[dim]  video path can be quoted • fps 1-60 • provider auto-detects from model • base-url for openrouter/ollama[/]");
+        AnsiConsole.MarkupLine("[dim]  tip: drop zone accepts drag from Explorer (pastes quoted path) • Video field also accepts paste[/]");
         if (_log.Count > 0) AnsiConsole.Write(BuildLivePanel(_log.Last()));
 
-        // Erase leftover lines from previous taller frame
         try { Console.Write("\x1b[J"); } catch { }
     }
 
@@ -324,6 +429,7 @@ internal sealed class TuiApp
         4 => string.IsNullOrWhiteSpace(_state.ApiKey) ? $"env:{ProbeEnvKey()}" : new string('•', Math.Min(12, _state.ApiKey.Length)),
         5 => _state.BaseUrl ?? "",
         6 => _state.Output,
+        7 => string.IsNullOrWhiteSpace(_state.VideoPath) ? "— drop here" : "✓ " + Path.GetFileName(_state.VideoPath),
         _ => ""
     };
 
