@@ -16,11 +16,20 @@ internal sealed class FrameplayConfig
     [JsonPropertyName("provider")]
     public string? Provider { get; set; }
 
+    [JsonPropertyName("model")]
+    public string? Model { get; set; }
+
     [JsonPropertyName("baseUrl")]
     public string? BaseUrl { get; set; }
 
     [JsonPropertyName("output")]
     public string? Output { get; set; }
+
+    [JsonPropertyName("video")]
+    public string? Video { get; set; }
+
+    [JsonPropertyName("fps")]
+    public int? Fps { get; set; }
 }
 
 internal static class ConfigStore

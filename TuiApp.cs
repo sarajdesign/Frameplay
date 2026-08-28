@@ -35,6 +35,8 @@ internal sealed class TuiApp
     private string? _modelFetchStatus = null;
     private int _prevWidth = 0;
     private int _prevHeight = 0;
+    private bool _logCollapsed = true;
+    private int _logScrollOffset = 0;
 
     // Providers as requested: gemini, openai, anthropic, custom
     private readonly string[] _providerOptions = ["gemini", "openai", "anthropic", "custom"];
@@ -53,7 +55,7 @@ internal sealed class TuiApp
     {
         get
         {
-            return ["Video", "FPS", "Provider", "  ↳ API Key", "  ↳ Base URL", "Model", "Output", "Drop MP4"];
+            return ["Video", "FPS", "Provider", "  ↳ API Key", "  ↳ Base URL", "Model", "Output", "Drop MP4", "Logs"];
         }
     }
     private bool IsRunActive => _active == CurrentFields.Length;
@@ -63,10 +65,11 @@ internal sealed class TuiApp
     {
         var cfg = ConfigStore.Load();
         _state.Output = cfg.Output ?? "scene_context.md";
-        _state.Fps = 15;
+        _state.Fps = cfg.Fps ?? 15;
         _state.Provider = !string.IsNullOrWhiteSpace(cfg.Provider) && _fallbackModels.ContainsKey(cfg.Provider) ? cfg.Provider : "gemini";
-        _state.Model = "gemini-2.5-flash";
+        _state.Model = !string.IsNullOrWhiteSpace(cfg.Model) ? cfg.Model : "gemini-2.5-flash";
         if (!string.IsNullOrWhiteSpace(cfg.BaseUrl)) _state.BaseUrl = cfg.BaseUrl;
+        if (!string.IsNullOrWhiteSpace(cfg.Video)) _state.VideoPath = cfg.Video;
         var savedKey = ConfigStore.GetApiKey(_state.Provider);
         if (!string.IsNullOrWhiteSpace(savedKey))
         {
@@ -168,10 +171,20 @@ internal sealed class TuiApp
                             : (_active + 1) % totalFields;
                         break;
                     case ConsoleKey.UpArrow:
+                        if (!IsRunActive && _active < CurrentFields.Length && CurrentFields[_active] == "Logs" && !_logCollapsed)
+                        {
+                            if (_logScrollOffset > 0) _logScrollOffset--;
+                            break;
+                        }
                         _dropBuffer = "";
                         _active = (_active - 1 + totalFields) % totalFields;
                         break;
                     case ConsoleKey.DownArrow:
+                        if (!IsRunActive && _active < CurrentFields.Length && CurrentFields[_active] == "Logs" && !_logCollapsed)
+                        {
+                            _logScrollOffset++;
+                            break;
+                        }
                         _dropBuffer = "";
                         _active = (_active + 1) % totalFields;
                         break;
@@ -301,17 +314,36 @@ internal sealed class TuiApp
                 if (!string.IsNullOrWhiteSpace(picked))
                 {
                     _state.VideoPath = picked;
-                    _status = $"Selected: {Path.GetFileName(picked)}";
+                    if (AnsiConsole.Confirm($"Save Video path '{Path.GetFileName(picked)}' persistently?", defaultValue: false))
+                    {
+                        var c = ConfigStore.Load(); c.Video = picked; ConfigStore.Save(c);
+                        _status = $"Selected: {Path.GetFileName(picked)} — saved";
+                    }
+                    else _status = $"Selected: {Path.GetFileName(picked)} (session)";
                     _isError = false;
                 }
                 else
                 {
                     var path = PromptText("Video path", _state.VideoPath ?? "", "e.g. ./prototype.mp4 — tip: drop zone also accepts Explorer");
-                    if (path != null) _state.VideoPath = path.Trim().Trim('"');
-                    if (!string.IsNullOrWhiteSpace(_state.VideoPath) && File.Exists(_state.VideoPath))
+                    if (path != null)
                     {
-                        _status = $"Video set: {Path.GetFileName(_state.VideoPath)}";
-                        _isError = false;
+                        var trimmed = path.Trim().Trim('"');
+                        if (!string.IsNullOrWhiteSpace(trimmed) && File.Exists(trimmed))
+                        {
+                            _state.VideoPath = trimmed;
+                            if (AnsiConsole.Confirm($"Save Video path persistently?", defaultValue: false))
+                            {
+                                var c2 = ConfigStore.Load(); c2.Video = trimmed; ConfigStore.Save(c2);
+                                _status = $"Video set: {Path.GetFileName(trimmed)} — saved";
+                            }
+                            else _status = $"Video set: {Path.GetFileName(trimmed)} (session)";
+                            _isError = false;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(trimmed))
+                        {
+                            _status = $"File not found: {trimmed}";
+                            _isError = true;
+                        }
                     }
                 }
             }
@@ -321,7 +353,12 @@ internal sealed class TuiApp
                 if (int.TryParse(fpsStr, out var fps) && fps is >= 1 and <= 60)
                 {
                     _state.Fps = fps;
-                    _status = $"FPS set to {fps}";
+                    if (AnsiConsole.Confirm($"Save FPS={fps} persistently?", defaultValue: false))
+                    {
+                        var c = ConfigStore.Load(); c.Fps = fps; ConfigStore.Save(c);
+                        _status = $"FPS set to {fps} — saved";
+                    }
+                    else _status = $"FPS set to {fps} (session)";
                     _isError = false;
                 }
                 else if (fpsStr != null) { _status = "FPS must be 1-60"; _isError = true; }
@@ -334,20 +371,17 @@ internal sealed class TuiApp
                         .AddChoices(_providerOptions)
                         .HighlightStyle(new Style(Color.Cyan1)));
                 _state.Provider = p;
-                var _cfg = ConfigStore.Load();
-                _cfg.Provider = p;
-                ConfigStore.Save(_cfg);
+                if (AnsiConsole.Confirm($"Save Provider '{p}' persistently?", defaultValue: true))
+                {
+                    var _cfg = ConfigStore.Load(); _cfg.Provider = p; ConfigStore.Save(_cfg);
+                    _status = $"Provider {p} — saved";
+                }
+                else _status = $"Provider set to {p} — session";
                 var _savedForProv = ConfigStore.GetApiKey(p);
                 if (!string.IsNullOrWhiteSpace(_savedForProv))
                 {
                     _state.ApiKey = _savedForProv;
-                    _status = $"Provider {p} — loaded saved key {_savedForProv[..Math.Min(4, _savedForProv.Length)]}****";
-                    _isError = false;
-                }
-                else
-                {
-                    // keep current in-memory key if it was for this provider, else clear
-                    _status = $"Provider set to {p} — configure API Key / Base URL below";
+                    _status += $" — loaded saved key {_savedForProv[..Math.Min(4, _savedForProv.Length)]}****";
                     _isError = false;
                 }
                 if (_fallbackModels.TryGetValue(p, out var arr) && !arr.Contains(_state.Model))
@@ -416,11 +450,18 @@ internal sealed class TuiApp
             else if (fieldName.Contains("Base URL"))
             {
                 var u = PromptText("Base URL (empty = default)", _state.BaseUrl ?? "", "e.g. http://localhost:11434 (custom) or https://api.openai.com");
-                _state.BaseUrl = string.IsNullOrWhiteSpace(u) ? null : u.Trim();
-                var _cfg2 = ConfigStore.Load();
-                _cfg2.BaseUrl = _state.BaseUrl;
-                ConfigStore.Save(_cfg2);
-                _status = string.IsNullOrWhiteSpace(_state.BaseUrl) ? "Base URL cleared (default) — saved" : $"Base URL set to {_state.BaseUrl} — saved";
+                var newBase = string.IsNullOrWhiteSpace(u) ? null : u.Trim();
+                if (AnsiConsole.Confirm($"Save Base URL '{(newBase ?? "(default)")}' persistently?", defaultValue: false))
+                {
+                    _state.BaseUrl = newBase;
+                    var _cfg2 = ConfigStore.Load(); _cfg2.BaseUrl = newBase; ConfigStore.Save(_cfg2);
+                    _status = string.IsNullOrWhiteSpace(newBase) ? "Base URL cleared — saved" : $"Base URL set to {newBase} — saved";
+                }
+                else
+                {
+                    _state.BaseUrl = newBase;
+                    _status = string.IsNullOrWhiteSpace(newBase) ? "Base URL cleared (session)" : $"Base URL set to {newBase} (session)";
+                }
                 _isError = false;
                 _dynamicModels = null;
             }
@@ -458,7 +499,12 @@ internal sealed class TuiApp
                     if (!string.IsNullOrWhiteSpace(custom)) _state.Model = custom.Trim();
                 }
                 else _state.Model = sel;
-                _status = $"Model set to {_state.Model} {(models != null ? "(from API)" : "")}";
+                if (AnsiConsole.Confirm($"Save Model '{_state.Model}' persistently?", defaultValue: false))
+                {
+                    var c = ConfigStore.Load(); c.Model = _state.Model; c.Provider = _state.Provider; ConfigStore.Save(c);
+                    _status = $"Model set to {_state.Model} {(models != null ? "(from API)" : "")} — saved";
+                }
+                else _status = $"Model set to {_state.Model} {(models != null ? "(from API)" : "")} (session)";
                 _isError = false;
             }
             else if (fieldName == "Output")
@@ -466,13 +512,27 @@ internal sealed class TuiApp
                 var o = PromptText("Output file", _state.Output, "e.g. scene_context.md");
                 if (!string.IsNullOrWhiteSpace(o))
                 {
-                    _state.Output = o.Trim();
-                    var _cfg3 = ConfigStore.Load();
-                    _cfg3.Output = _state.Output;
-                    ConfigStore.Save(_cfg3);
-                    _status = $"Output set to {_state.Output} — saved";
+                    var newOut = o.Trim();
+                    if (AnsiConsole.Confirm($"Save Output '{newOut}' persistently?", defaultValue: false))
+                    {
+                        _state.Output = newOut;
+                        var _cfg3 = ConfigStore.Load(); _cfg3.Output = newOut; ConfigStore.Save(_cfg3);
+                        _status = $"Output set to {newOut} — saved";
+                    }
+                    else
+                    {
+                        _state.Output = newOut;
+                        _status = $"Output set to {newOut} (session)";
+                    }
                     _isError = false;
                 }
+            }
+            else if (fieldName == "Logs")
+            {
+                _logCollapsed = !_logCollapsed;
+                _logScrollOffset = 0;
+                _status = _logCollapsed ? "Logs collapsed" : "Logs expanded — Up/Down to scroll, Enter to collapse";
+                _isError = false;
             }
             else if (fieldName.Contains("Drop MP4"))
             {
@@ -707,9 +767,47 @@ internal sealed class TuiApp
         AnsiConsole.Write(runPanel);
         AnsiConsole.Write(dropPanel);
         AnsiConsole.Write(statusPanel);
-        var tip = "tip: Enter on Video/Drop opens picker • drop accepts paste • Model live";
+
+        // Logs — collapsible, scrollable, height-limited to prevent overflow flicker
+        bool logsActive = _active < CurrentFields.Length && CurrentFields[_active] == "Logs";
+        string logHeader = logsActive ? $" [#E8D065]logs[/] {( _logCollapsed ? "[dim](collapsed — Enter to expand)[/]" : "[#E8D065]● expanded — Up/Down scroll, Enter collapse[/]")}" : " [dim]logs[/] ";
+        if (_log.Count > 0)
+        {
+            if (_logCollapsed)
+            {
+                var summary = new Panel(new Markup($"[dim]{_log.Count} lines — press Enter on Logs to expand[/] [grey]{Markup.Escape(TruncateMiddle(_log.Last(), panelWidth - 20))}[/]"))
+                    .Header(logHeader, Justify.Left).BorderColor(logsActive ? Accent : Muted).RoundedBorder().Expand();
+                AnsiConsole.Write(summary);
+            }
+            else
+            {
+                // Calculate available height: window height minus already rendered approx
+                int winH = 0;
+                try { winH = Console.WindowHeight; } catch { winH = 40; }
+                if (winH < 10) winH = 40;
+                int used = 14 + CurrentFields.Length; // header + form + run + drop + status + tip
+                int avail = Math.Max(5, winH - used - 4);
+                // Clamp scroll offset
+                if (_logScrollOffset < 0) _logScrollOffset = 0;
+                if (_logScrollOffset > Math.Max(0, _log.Count - avail)) _logScrollOffset = Math.Max(0, _log.Count - avail);
+                var visible = _log.Skip(_logScrollOffset).Take(avail).ToList();
+                var content = string.Join("\n", visible.Select(l => $"[grey]{Markup.Escape(TruncateMiddle(l, panelWidth - 4))}[/]"));
+                if (visible.Count < _log.Count)
+                    content += $"\n[dim]... {_log.Count - visible.Count} more — Up/Down scroll ({_logScrollOffset}/{_log.Count - avail})[/]";
+                var logPanel = new Panel(new Markup(content))
+                    .Header(logHeader, Justify.Left).BorderColor(logsActive ? Accent : Muted).RoundedBorder().Expand();
+                AnsiConsole.Write(logPanel);
+            }
+        }
+        else
+        {
+            var emptyLog = new Panel(new Markup("[dim]no logs — run to see output[/]"))
+                .Header(logHeader, Justify.Left).BorderColor(logsActive ? Accent : Muted).RoundedBorder().Expand();
+            AnsiConsole.Write(emptyLog);
+        }
+
+        var tip = "tip: Enter on Video/Drop opens picker • drop accepts paste • Model live • Logs: Enter collapse/expand";
         AnsiConsole.MarkupLine($"[dim]  {Markup.Escape(TruncateMiddle(tip, panelWidth - 4))}[/]");
-        if (_log.Count > 0) AnsiConsole.Write(BuildLivePanel(_log.Last()));
 
         try { Console.Write("\x1b[J"); } catch { }
     }
