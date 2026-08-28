@@ -703,6 +703,13 @@ internal sealed class TuiApp
         try { Console.Write("\x1b[J"); } catch { }
     }
 
+    private static string GetDefaultBaseUrl(string provider) => provider.ToLowerInvariant() switch
+    {
+        "gemini" or "google" => "https://generativelanguage.googleapis.com",
+        "anthropic" or "claude" => "https://api.anthropic.com",
+        _ => "https://api.openai.com" // openai, custom, etc.
+    };
+
     private string GetFieldValue(int idx)
     {
         var field = CurrentFields[idx];
@@ -716,7 +723,11 @@ internal sealed class TuiApp
             if (key.Length <= 4) return new string('*', key.Length);
             return key[..4] + new string('*', Math.Min(12, key.Length - 4)) + $" ({key.Length} chars)";
         }
-        if (field.Contains("Base URL")) return _state.BaseUrl ?? "";
+        if (field.Contains("Base URL"))
+        {
+            if (!string.IsNullOrWhiteSpace(_state.BaseUrl)) return _state.BaseUrl;
+            return $"{GetDefaultBaseUrl(_state.Provider)} (default)";
+        }
         if (field == "Model") return _state.Model;
         if (field == "Output") return _state.Output;
         if (field.Contains("Drop MP4")) return string.IsNullOrWhiteSpace(_state.VideoPath) ? "— drop here" : "✓ " + Path.GetFileName(_state.VideoPath);
