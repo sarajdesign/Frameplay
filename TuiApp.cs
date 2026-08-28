@@ -11,13 +11,18 @@ internal sealed class TuiApp
     [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int nStdHandle);
     [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
     [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("shell32.dll")] static extern void DragAcceptFiles(IntPtr hWnd, bool fAccept);
     const int STD_INPUT_HANDLE = -10;
+    const int STD_OUTPUT_HANDLE = -11;
     const uint ENABLE_PROCESSED_INPUT = 0x0001;
     const uint ENABLE_LINE_INPUT = 0x0002;
     const uint ENABLE_ECHO_INPUT = 0x0004;
     const uint ENABLE_WINDOW_INPUT = 0x0008;
     const uint ENABLE_MOUSE_INPUT = 0x0010;
     const uint ENABLE_EXTENDED_FLAGS = 0x0080;
+    const uint ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004;
+    const uint ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200;
 
     private readonly TuiState _state = new();
     private int _active = 0;
@@ -67,6 +72,9 @@ internal sealed class TuiApp
         IntPtr hIn = IntPtr.Zero;
         bool modeSaved = false;
 
+        uint prevOutMode = 0;
+        IntPtr hOut = IntPtr.Zero;
+        bool outModeSaved = false;
         if (OperatingSystem.IsWindows())
         {
             try
@@ -76,8 +84,14 @@ internal sealed class TuiApp
                 {
                     modeSaved = true;
                     uint newMode = (prevMode & ~(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))
-                                   | ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS;
+                                   | ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS | ENABLE_VIRTUAL_TERMINAL_INPUT;
                     SetConsoleMode(hIn, newMode);
+                }
+                hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+                if (GetConsoleMode(hOut, out prevOutMode))
+                {
+                    outModeSaved = true;
+                    SetConsoleMode(hOut, prevOutMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
                 }
             }
             catch { }
@@ -191,6 +205,7 @@ internal sealed class TuiApp
             Console.CursorVisible = prevCursorVisible;
             Console.TreatControlCAsInput = prevTreatCtrlC;
             if (modeSaved) try { SetConsoleMode(hIn, prevMode); } catch { }
+            if (outModeSaved) try { SetConsoleMode(hOut, prevOutMode); } catch { }
             Console.WriteLine();
         }
     }
@@ -223,10 +238,13 @@ internal sealed class TuiApp
         try { Console.Write("\x1b[?1049h"); } catch { }
         try { AnsiConsole.Console.Cursor.Hide(); } catch { }
         try { Console.Clear(); } catch { }
+        // Enable drop — Windows Terminal will paste path instead of showing prohibition (Image 3)
+        try { DragAcceptFiles(GetConsoleWindow(), true); } catch { }
     }
 
     private static void LeaveAltBuffer()
     {
+        try { DragAcceptFiles(GetConsoleWindow(), false); } catch { }
         try { Console.Write("\x1b[?1049l"); } catch { }
         try { AnsiConsole.Console.Cursor.Show(); } catch { }
     }
@@ -540,8 +558,24 @@ internal sealed class TuiApp
             .Expand();
     }
 
+    private static string TruncateMiddle(string s, int maxLen)
+    {
+        if (string.IsNullOrEmpty(s) || maxLen <= 0 || s.Length <= maxLen) return s;
+        if (maxLen <= 3) return s[..maxLen];
+        int keep = maxLen - 3;
+        int front = keep / 2;
+        int back = keep - front;
+        return s[..front] + "..." + s[^back..];
+    }
+
     private void Render()
     {
+        int winW = 0;
+        try { winW = Console.WindowWidth; } catch { winW = 80; }
+        if (winW < 20) winW = 80;
+        int panelWidth = Math.Max(40, Math.Min(winW - 1, 120));
+        int maxValueWidth = Math.Max(20, panelWidth - 28);
+
         try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
 
         var header = new Panel(new Markup("[white]frameplay[/] [dim]— model-agnostic director's script  •  Python OpenCV + vision LLM[/]"))
@@ -552,7 +586,8 @@ internal sealed class TuiApp
         {
             var isActive = i == _active;
             var label = fields[i];
-            var value = GetFieldValue(i);
+            var rawValue = GetFieldValue(i);
+            var value = TruncateMiddle(rawValue, maxValueWidth);
             // Sub-fields indented
             var isSub = IsSubField(i);
             var prefix = isActive ? "[cyan]›[/] " : "  ";
@@ -576,8 +611,8 @@ internal sealed class TuiApp
         var formPanel = new Panel(form).Header(" [grey]configuration[/] ", Justify.Left).BorderColor(Color.Grey).RoundedBorder().Expand();
         var statusText = _status == null
             ? "[dim]ready — Tab/↑↓ navigate • Enter edit • Ctrl+Enter/F5 or Run button • Esc quit[/]"
-            : _isError ? $"[red]{Markup.Escape(_status)}[/]" : $"[green]{Markup.Escape(_status)}[/]";
-        if (_modelFetchStatus != null) statusText += $" [dim]| {_modelFetchStatus}[/]";
+            : _isError ? $"[red]{Markup.Escape(TruncateMiddle(_status, panelWidth - 4))}[/]" : $"[green]{Markup.Escape(TruncateMiddle(_status, panelWidth - 4))}[/]";
+        if (_modelFetchStatus != null) statusText += $" [dim]| {Markup.Escape(TruncateMiddle(_modelFetchStatus, 30))}[/]";
         var statusPanel = new Panel(new Markup(statusText)).BorderColor(_isError ? Color.Red : Color.Grey).RoundedBorder().Expand();
 
         var dropActive = fields[_active].Contains("Drop");
@@ -597,7 +632,8 @@ internal sealed class TuiApp
         AnsiConsole.Write(formPanel);
         AnsiConsole.Write(dropPanel);
         AnsiConsole.Write(statusPanel);
-        AnsiConsole.MarkupLine("[dim]  tip: Video/Drop MP4 opens Explorer picker • drop zone also accepts paste • Model fetched live from API[/]");
+        var tip = "tip: Enter on Video/Drop opens picker • drop accepts paste • Model live";
+        AnsiConsole.MarkupLine($"[dim]  {Markup.Escape(TruncateMiddle(tip, panelWidth - 4))}[/]");
         if (_log.Count > 0) AnsiConsole.Write(BuildLivePanel(_log.Last()));
 
         try { Console.Write("\x1b[J"); } catch { }
