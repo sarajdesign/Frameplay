@@ -702,7 +702,7 @@ internal sealed class TuiApp
 
         try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
 
-        // ANSI art header — loaded from ART.txt (fallback to plain)
+        // ANSI art header — loaded from ART.txt (fallback to plain), no wrap
         string[] artLines;
         try
         {
@@ -716,8 +716,16 @@ internal sealed class TuiApp
         {
             artLines = new[] { "FRAMEPLAY" };
         }
-        var artMarkup = string.Join("\n", artLines.Select(l => $"[#E8D065]{Markup.Escape(l.TrimEnd())}[/]"));
-        var subtitle = "[#938D72]model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]";
+        // Truncate art to panel width to prevent wrap glitch (Image 1)
+        int artMaxWidth = Math.Max(20, panelWidth - 4);
+        var clippedArt = artLines.Select(l =>
+        {
+            var raw = l.TrimEnd();
+            if (raw.Length > artMaxWidth) raw = raw.Substring(0, artMaxWidth);
+            return $"[#E8D065]{Markup.Escape(raw)}[/]";
+        });
+        var artMarkup = string.Join("\n", clippedArt);
+        var subtitle = $"[#938D72]{Markup.Escape(TruncateMiddle("model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM", artMaxWidth))}[/]";
         var headerContent = artLines.Length == 1 && artLines[0] == "FRAMEPLAY"
             ? $"[#E8D065]FRAMEPLAY[/] {subtitle}"
             : artMarkup + "\n" + subtitle;
