@@ -740,19 +740,25 @@ internal sealed class TuiApp
         if (requiredWidth > 200) requiredWidth = 200;
         EnsureMinWidth(requiredWidth);
         try { winW = Console.WindowWidth; } catch { }
-        if (winW < requiredWidth) winW = requiredWidth;
+        // Fallback to plain text if window still too narrow (e.g., VS Code terminal, small screen)
+        bool usePlainHeader = winW < requiredWidth;
+        if (usePlainHeader)
+        {
+            artLines = new[] { "FRAMEPLAY" };
+            // Don't force winW to requiredWidth — keep actual window width for plain header
+        }
+        else if (winW < requiredWidth) winW = requiredWidth;
 
-        int panelWidth = Math.Max(requiredWidth, Math.Min(winW - 1, 200));
+        int panelWidth = usePlainHeader
+            ? Math.Max(40, Math.Min(winW - 1, 120))
+            : Math.Max(requiredWidth, Math.Min(winW - 1, 200));
         int maxValueWidth = Math.Max(20, panelWidth - 28);
 
         try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
 
-        // No truncation — window is now wide enough, art renders fully (fixes Image 1 clipped PLAY)
-        var artMarkup = string.Join("\n", artLines.Select(l => $"[#E8D065]{Markup.Escape(l.TrimEnd())}[/]"));
-        var subtitle = $"[#938D72]model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]";
         var headerContent = artLines.Length == 1 && artLines[0] == "FRAMEPLAY"
-            ? $"[#E8D065]FRAMEPLAY[/] {subtitle}"
-            : artMarkup + "\n" + subtitle;
+            ? $"[#E8D065]FRAMEPLAY[/] [#938D72]— model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]"
+            : string.Join("\n", artLines.Select(l => $"[#E8D065]{Markup.Escape(l.TrimEnd())}[/]")) + $"\n[#938D72]model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]";
         var header = new Panel(new Markup(headerContent))
             .BorderColor(Muted).RoundedBorder().Expand();
         var form = new Grid(); form.AddColumn(); form.AddColumn();
