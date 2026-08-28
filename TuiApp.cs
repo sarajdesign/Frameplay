@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
 using Spectre.Console;
 using Frameplay.Providers;
+using Panel = Spectre.Console.Panel;
+using Color = Spectre.Console.Color;
 
 namespace Frameplay;
 
@@ -51,7 +53,6 @@ internal sealed class TuiApp
         IntPtr hIn = IntPtr.Zero;
         bool modeSaved = false;
 
-        // Disable Windows console beep — processed input causes \a on Tab/arrows when not handled
         if (OperatingSystem.IsWindows())
         {
             try
@@ -117,30 +118,25 @@ internal sealed class TuiApp
                         if (_dropBuffer.Length > 0) _dropBuffer = _dropBuffer[..^1];
                         break;
                     default:
-                        // Drag-drop / paste handling — Windows Terminal pastes dropped file path as keystrokes
-                        // Accumulate printable chars; if buffer looks like an mp4 path that exists, adopt it
                         if (key.KeyChar != '\0' && !char.IsControl(key.KeyChar))
                         {
-                            // Reset buffer if too old (2s gap)
                             if ((DateTime.Now - _lastDropChar).TotalSeconds > 2) _dropBuffer = "";
                             _lastDropChar = DateTime.Now;
                             _dropBuffer += key.KeyChar;
 
-                            // Try to extract quoted or unquoted mp4 path from buffer
                             var candidate = ExtractMp4Path(_dropBuffer);
                             if (candidate != null && File.Exists(candidate))
                             {
                                 _state.VideoPath = candidate;
-                                _status = $"Dropped: {candidate}";
+                                _status = $"Dropped: {Path.GetFileName(candidate)}";
                                 _isError = false;
                                 _dropBuffer = "";
                             }
-                            else if (_dropBuffer.Length > 260) // avoid unbounded growth
+                            else if (_dropBuffer.Length > 300)
                             {
-                                _dropBuffer = _dropBuffer[^260..];
+                                _dropBuffer = _dropBuffer[^300..];
                             }
                         }
-                        // Swallow all other keys silently — no bell
                         break;
                 }
             }
@@ -158,20 +154,31 @@ internal sealed class TuiApp
     private static string? ExtractMp4Path(string s)
     {
         s = s.Trim();
-        // Remove surrounding quotes added by Explorer drop
-        var trimmed = s.Trim('"').Trim('\'');
-        // If contains mp4, extract longest substring ending with .mp4
+        var trimmed = s.Trim('"').Trim('\'').Trim();
+        // Direct file exists check first
+        if (File.Exists(trimmed) && trimmed.ToLowerInvariant().EndsWith(".mp4")) return trimmed;
         var lower = trimmed.ToLowerInvariant();
         var idx = lower.LastIndexOf(".mp4");
         if (idx < 0) return null;
-        // Find start — look backwards for quote or start
+        // Find opening quote if present
         int start = trimmed.LastIndexOf('"', idx);
         if (start < 0) start = trimmed.LastIndexOf('\'', idx);
-        if (start < 0) start = 0; else start++;
+        if (start < 0)
+        {
+            // Find start of path (look for space before drive letter)
+            int spaceIdx = trimmed.LastIndexOf(' ', idx);
+            start = spaceIdx >= 0 ? spaceIdx : 0;
+        }
+        else start++;
         var candidate = trimmed[start..(idx + 4)].Trim().Trim('"').Trim('\'');
-        // Also try whole trimmed if it is a path
-        if (File.Exists(trimmed)) return trimmed;
         if (File.Exists(candidate)) return candidate;
+        // Try without leading quote handling
+        var lastSpace = trimmed.LastIndexOf(' ', idx);
+        if (lastSpace >= 0)
+        {
+            var alt = trimmed[(lastSpace + 1)..(idx + 4)].Trim('"').Trim('\'');
+            if (File.Exists(alt)) return alt;
+        }
         return null;
     }
 
@@ -188,6 +195,33 @@ internal sealed class TuiApp
         try { AnsiConsole.Console.Cursor.Show(); } catch { }
     }
 
+    private static string? BrowseMp4Dialog()
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        string? result = null;
+        var t = new Thread(() =>
+        {
+            try
+            {
+                using var dlg = new System.Windows.Forms.OpenFileDialog
+                {
+                    Filter = "MP4 Video (*.mp4)|*.mp4|All Files (*.*)|*.*",
+                    Title = "Select MP4 prototype",
+                    CheckFileExists = true,
+                    Multiselect = false,
+                    RestoreDirectory = true
+                };
+                if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                    result = dlg.FileName;
+            }
+            catch { }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join();
+        return result;
+    }
+
     private async Task EditFieldAsync(int idx)
     {
         AnsiConsole.Clear();
@@ -197,14 +231,47 @@ internal sealed class TuiApp
             {
                 case 0:
                 {
-                    var path = PromptText("Video path", _state.VideoPath ?? "", "e.g. ./prototype.mp4 — tip: drag MP4 from Explorer");
-                    if (path != null) _state.VideoPath = path.Trim().Trim('"');
+                    var choice = AnsiConsole.Prompt(
+                        new SelectionPrompt<string>()
+                            .Title("Video source — [dim]Enter path or browse[/]")
+                            .AddChoices(new[] { "Browse… (file explorer)", "Type / paste path" })
+                            .HighlightStyle(new Style(Color.Cyan1)));
+                    if (choice.StartsWith("Browse"))
+                    {
+                        var picked = BrowseMp4Dialog();
+                        if (!string.IsNullOrWhiteSpace(picked))
+                        {
+                            _state.VideoPath = picked;
+                            _status = $"Selected: {Path.GetFileName(picked)}";
+                            _isError = false;
+                        }
+                        else
+                        {
+                            _status = "Browse cancelled";
+                            _isError = false;
+                        }
+                    }
+                    else
+                    {
+                        var path = PromptText("Video path", _state.VideoPath ?? "", "e.g. ./prototype.mp4 — tip: drag MP4 here, then Enter");
+                        if (path != null) _state.VideoPath = path.Trim().Trim('"');
+                        if (!string.IsNullOrWhiteSpace(_state.VideoPath) && File.Exists(_state.VideoPath))
+                        {
+                            _status = $"Video set: {Path.GetFileName(_state.VideoPath)}";
+                            _isError = false;
+                        }
+                    }
                     break;
                 }
                 case 1:
                 {
                     var fpsStr = PromptText("FPS (1-60)", _state.Fps.ToString(), "e.g. 15");
-                    if (int.TryParse(fpsStr, out var fps) && fps is >= 1 and <= 60) _state.Fps = fps;
+                    if (int.TryParse(fpsStr, out var fps) && fps is >= 1 and <= 60)
+                    {
+                        _state.Fps = fps;
+                        _status = $"FPS set to {fps}";
+                        _isError = false;
+                    }
                     else if (fpsStr != null) { _status = "FPS must be 1-60"; _isError = true; }
                     break;
                 }
@@ -218,6 +285,8 @@ internal sealed class TuiApp
                     _state.Provider = p;
                     if (_state.Provider != "auto" && !_modelsByProvider[_state.Provider].Contains(_state.Model))
                         _state.Model = _modelsByProvider[_state.Provider][0];
+                    _status = $"Provider set to {p}";
+                    _isError = false;
                     break;
                 }
                 case 3:
@@ -236,6 +305,8 @@ internal sealed class TuiApp
                         if (!string.IsNullOrWhiteSpace(custom)) _state.Model = custom.Trim();
                     }
                     else _state.Model = sel;
+                    _status = $"Model set to {_state.Model}";
+                    _isError = false;
                     break;
                 }
                 case 4:
@@ -245,27 +316,68 @@ internal sealed class TuiApp
                             .PromptStyle("grey")
                             .AllowEmpty()
                             .Secret());
-                    _state.ApiKey = string.IsNullOrWhiteSpace(k) ? null : k.Trim();
+                    if (string.IsNullOrWhiteSpace(k))
+                    {
+                        _state.ApiKey = null;
+                        _status = "API key cleared — using env";
+                        _isError = false;
+                    }
+                    else
+                    {
+                        _state.ApiKey = k.Trim();
+                        _status = $"API key saved {new string('•', Math.Min(8, _state.ApiKey.Length))} ({_state.ApiKey.Length} chars)";
+                        _isError = false;
+                    }
                     break;
                 }
                 case 5:
                 {
                     var u = PromptText("Base URL (empty = default)", _state.BaseUrl ?? "", "e.g. http://localhost:11434");
                     _state.BaseUrl = string.IsNullOrWhiteSpace(u) ? null : u.Trim();
+                    _status = string.IsNullOrWhiteSpace(_state.BaseUrl) ? "Base URL cleared (default)" : $"Base URL set to {_state.BaseUrl}";
+                    _isError = false;
                     break;
                 }
                 case 6:
                 {
                     var o = PromptText("Output file", _state.Output, "e.g. scene_context.md");
-                    if (!string.IsNullOrWhiteSpace(o)) _state.Output = o.Trim();
+                    if (!string.IsNullOrWhiteSpace(o))
+                    {
+                        _state.Output = o.Trim();
+                        _status = $"Output set to {_state.Output}";
+                        _isError = false;
+                    }
                     break;
                 }
-                case 7: // Drop MP4
+                case 7: // Drop MP4 — explicit browse
                 {
-                    AnsiConsole.MarkupLine("[cyan]Drop MP4[/] — drag a .mp4 from Explorer onto this window, then press Enter");
-                    AnsiConsole.MarkupLine("[dim]Or type/paste path. Explorer drop pastes quoted path automatically.[/]");
-                    var path = PromptText("MP4 path", _state.VideoPath ?? "", "C:\\Videos\\prototype.mp4");
-                    if (path != null) _state.VideoPath = path.Trim().Trim('"');
+                    var picked = BrowseMp4Dialog();
+                    if (!string.IsNullOrWhiteSpace(picked))
+                    {
+                        _state.VideoPath = picked;
+                        _status = $"Dropped: {Path.GetFileName(picked)}";
+                        _isError = false;
+                    }
+                    else
+                    {
+                        AnsiConsole.MarkupLine("[dim]Browse cancelled — you can also drag an MP4 onto the window and it will auto-fill.[/]");
+                        var path = PromptText("MP4 path", _state.VideoPath ?? "", "C:\\Videos\\prototype.mp4");
+                        if (!string.IsNullOrWhiteSpace(path))
+                        {
+                            var trimmed = path.Trim().Trim('"');
+                            if (File.Exists(trimmed))
+                            {
+                                _state.VideoPath = trimmed;
+                                _status = $"Video set: {Path.GetFileName(trimmed)}";
+                                _isError = false;
+                            }
+                            else
+                            {
+                                _status = $"File not found: {trimmed}";
+                                _isError = true;
+                            }
+                        }
+                    }
                     break;
                 }
             }
@@ -396,12 +508,11 @@ internal sealed class TuiApp
             : _isError ? $"[red]{Markup.Escape(_status)}[/]" : $"[green]{Markup.Escape(_status)}[/]";
         var statusPanel = new Panel(new Markup(statusText)).BorderColor(_isError ? Color.Red : Color.Grey).RoundedBorder().Expand();
 
-        // Drop zone — open section below config
         var dropActive = _active == 7;
         var dropValue = string.IsNullOrWhiteSpace(_state.VideoPath) ? "" : _state.VideoPath;
         var dropContent = string.IsNullOrWhiteSpace(dropValue)
             ? "[dim]Drag & drop an MP4 from Explorer onto this window[/]\n[dim]or press Enter to browse…[/]"
-            : $"[white]{Markup.Escape(dropValue)}[/]\n[green]✓ ready[/] [dim]— drop another to replace[/]";
+            : $"[white]{Markup.Escape(dropValue)}[/]\n[green]✓ ready[/] [dim]— drop another to replace • Enter to browse[/]";
         if (!string.IsNullOrWhiteSpace(_dropBuffer))
             dropContent += $"\n[cyan]…{Markup.Escape(_dropBuffer[^Math.Min(40, _dropBuffer.Length)..])}[/]";
         var dropPanel = new Panel(new Markup(dropContent))
@@ -414,7 +525,7 @@ internal sealed class TuiApp
         AnsiConsole.Write(formPanel);
         AnsiConsole.Write(dropPanel);
         AnsiConsole.Write(statusPanel);
-        AnsiConsole.MarkupLine("[dim]  tip: drop zone accepts drag from Explorer (pastes quoted path) • Video field also accepts paste[/]");
+        AnsiConsole.MarkupLine("[dim]  tip: Enter on Video or Drop MP4 opens file explorer • drop zone also pastes quoted path[/]");
         if (_log.Count > 0) AnsiConsole.Write(BuildLivePanel(_log.Last()));
 
         try { Console.Write("\x1b[J"); } catch { }
