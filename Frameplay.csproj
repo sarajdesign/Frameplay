@@ -21,6 +21,9 @@
     <None Update="frame_extractor.py">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="ART.txt">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <!-- TS addon — optional, included if built -->
     <None Update="tui\dist\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

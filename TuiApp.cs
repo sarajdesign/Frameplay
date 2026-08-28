@@ -702,7 +702,26 @@ internal sealed class TuiApp
 
         try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
 
-        var header = new Panel(new Markup("[#E8D065]frameplay[/] [#938D72]— model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]"))
+        // ANSI art header — loaded from ART.txt (fallback to plain)
+        string[] artLines;
+        try
+        {
+            var artPath = Path.Combine(AppContext.BaseDirectory, "ART.txt");
+            if (!File.Exists(artPath)) artPath = Path.Combine(Directory.GetCurrentDirectory(), "ART.txt");
+            artLines = File.Exists(artPath) ? File.ReadAllLines(artPath) : Array.Empty<string>();
+            artLines = artLines.Where(l => l.Trim().Length > 0).Take(7).ToArray();
+            if (artLines.Length == 0) throw new Exception("no art");
+        }
+        catch
+        {
+            artLines = new[] { "FRAMEPLAY" };
+        }
+        var artMarkup = string.Join("\n", artLines.Select(l => $"[#E8D065]{Markup.Escape(l.TrimEnd())}[/]"));
+        var subtitle = "[#938D72]model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]";
+        var headerContent = artLines.Length == 1 && artLines[0] == "FRAMEPLAY"
+            ? $"[#E8D065]FRAMEPLAY[/] {subtitle}"
+            : artMarkup + "\n" + subtitle;
+        var header = new Panel(new Markup(headerContent))
             .BorderColor(Muted).RoundedBorder().Expand();
         var form = new Grid(); form.AddColumn(); form.AddColumn();
         var fields = CurrentFields;
