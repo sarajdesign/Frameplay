@@ -4,9 +4,7 @@ using Frameplay.Providers;
 namespace Frameplay;
 
 /// <summary>
-/// Opencode/Claude-inspired minimal TUI.
-/// No heavy widget framework — direct Spectre rendering + Console.ReadKey navigation.
-/// Clean, muted palette, rounded panels, single-column form.
+/// Opencode/Claude-inspired TUI — proper alternate-screen, in-place render, no bell.
 /// </summary>
 internal sealed class TuiApp
 {
@@ -31,72 +29,102 @@ internal sealed class TuiApp
 
     public async Task<int> RunAsync()
     {
-        Console.CursorVisible = false;
-        AnsiConsole.Clear();
-
-        // Pre-fill from env for convenience
         _state.Output = "scene_context.md";
         _state.Fps = 15;
         _state.Provider = "auto";
         _state.Model = "gemini-2.5-flash";
 
-        while (true)
+        var prevCursorVisible = Console.CursorVisible;
+        var prevTreatCtrlC = Console.TreatControlCAsInput;
+        Console.CursorVisible = false;
+        Console.TreatControlCAsInput = true;
+        EnterAltBuffer();
+        try
         {
-            Render();
-
-            var key = Console.ReadKey(intercept: true);
-
-            if (key.Key == ConsoleKey.Escape)
-                return 0;
-
-            if (key is { Key: ConsoleKey.Enter, Modifiers: ConsoleModifiers.Control } or { Key: ConsoleKey.F5 })
+            while (true)
             {
-                await ExecutePipelineAsync();
-                // wait for any key after run
-                continue;
-            }
+                Render();
 
-            switch (key.Key)
-            {
-                case ConsoleKey.Tab:
-                    _active = (key.Modifiers.HasFlag(ConsoleModifiers.Shift))
-                        ? (_active - 1 + _fields.Length) % _fields.Length
-                        : (_active + 1) % _fields.Length;
-                    break;
-                case ConsoleKey.UpArrow:
-                    _active = (_active - 1 + _fields.Length) % _fields.Length;
-                    break;
-                case ConsoleKey.DownArrow:
-                    _active = (_active + 1) % _fields.Length;
-                    break;
-                case ConsoleKey.Enter:
-                    await EditFieldAsync(_active);
-                    break;
+                var key = Console.ReadKey(intercept: true);
+
+                if (key.Key == ConsoleKey.Escape)
+                    return 0;
+
+                if (key is { Key: ConsoleKey.Enter, Modifiers: ConsoleModifiers.Control } or { Key: ConsoleKey.F5 })
+                {
+                    await ExecutePipelineAsync();
+                    continue;
+                }
+
+                switch (key.Key)
+                {
+                    case ConsoleKey.Tab:
+                        _active = key.Modifiers.HasFlag(ConsoleModifiers.Shift)
+                            ? (_active - 1 + _fields.Length) % _fields.Length
+                            : (_active + 1) % _fields.Length;
+                        break;
+                    case ConsoleKey.UpArrow:
+                        _active = (_active - 1 + _fields.Length) % _fields.Length;
+                        break;
+                    case ConsoleKey.DownArrow:
+                        _active = (_active + 1) % _fields.Length;
+                        break;
+                    case ConsoleKey.Enter:
+                        LeaveAltBuffer();
+                        Console.CursorVisible = true;
+                        await EditFieldAsync(_active);
+                        Console.CursorVisible = false;
+                        EnterAltBuffer();
+                        break;
+                    default:
+                        // swallow all other keys silently — no beep, no spam beyond the single Render() at loop top
+                        break;
+                }
             }
         }
+        finally
+        {
+            LeaveAltBuffer();
+            Console.CursorVisible = prevCursorVisible;
+            Console.TreatControlCAsInput = prevTreatCtrlC;
+            Console.WriteLine();
+        }
+    }
+
+    private static void EnterAltBuffer()
+    {
+        try { Console.Write("\x1b[?1049h"); } catch { }
+        try { AnsiConsole.Console.Cursor.Hide(); } catch { }
+        try { Console.Clear(); } catch { }
+    }
+
+    private static void LeaveAltBuffer()
+    {
+        try { Console.Write("\x1b[?1049l"); } catch { }
+        try { AnsiConsole.Console.Cursor.Show(); } catch { }
     }
 
     private async Task EditFieldAsync(int idx)
     {
-        Console.CursorVisible = true;
+        AnsiConsole.Clear();
         try
         {
             switch (idx)
             {
-                case 0: // Video
+                case 0:
                 {
                     var path = PromptText("Video path", _state.VideoPath ?? "", "e.g. ./prototype.mp4");
                     if (path != null) _state.VideoPath = path.Trim().Trim('"');
                     break;
                 }
-                case 1: // FPS
+                case 1:
                 {
                     var fpsStr = PromptText("FPS (1-60)", _state.Fps.ToString(), "e.g. 15");
                     if (int.TryParse(fpsStr, out var fps) && fps is >= 1 and <= 60) _state.Fps = fps;
                     else if (fpsStr != null) { _status = "FPS must be 1-60"; _isError = true; }
                     break;
                 }
-                case 2: // Provider
+                case 2:
                 {
                     var p = AnsiConsole.Prompt(
                         new SelectionPrompt<string>()
@@ -104,16 +132,14 @@ internal sealed class TuiApp
                             .AddChoices(_providerOptions)
                             .HighlightStyle(new Style(Color.Cyan1)));
                     _state.Provider = p;
-                    // snap model to provider default if mismatched
                     if (_state.Provider != "auto" && !_modelsByProvider[_state.Provider].Contains(_state.Model))
                         _state.Model = _modelsByProvider[_state.Provider][0];
                     break;
                 }
-                case 3: // Model
+                case 3:
                 {
                     var provKey = _state.Provider == "auto" ? "auto" : _state.Provider;
                     var choices = _modelsByProvider.TryGetValue(provKey, out var arr) ? arr : _modelsByProvider["auto"];
-                    // allow custom
                     var all = choices.Concat(["<custom>"]).ToArray();
                     var sel = AnsiConsole.Prompt(
                         new SelectionPrompt<string>()
@@ -128,7 +154,7 @@ internal sealed class TuiApp
                     else _state.Model = sel;
                     break;
                 }
-                case 4: // API Key
+                case 4:
                 {
                     var k = AnsiConsole.Prompt(
                         new TextPrompt<string>("API key (leave empty to use env)")
@@ -138,13 +164,13 @@ internal sealed class TuiApp
                     _state.ApiKey = string.IsNullOrWhiteSpace(k) ? null : k.Trim();
                     break;
                 }
-                case 5: // Base URL
+                case 5:
                 {
                     var u = PromptText("Base URL (empty = default)", _state.BaseUrl ?? "", "e.g. http://localhost:11434");
                     _state.BaseUrl = string.IsNullOrWhiteSpace(u) ? null : u.Trim();
                     break;
                 }
-                case 6: // Output
+                case 6:
                 {
                     var o = PromptText("Output file", _state.Output, "e.g. scene_context.md");
                     if (!string.IsNullOrWhiteSpace(o)) _state.Output = o.Trim();
@@ -154,7 +180,6 @@ internal sealed class TuiApp
         }
         finally
         {
-            Console.CursorVisible = false;
             AnsiConsole.Clear();
         }
         await Task.CompletedTask;
@@ -196,42 +221,49 @@ internal sealed class TuiApp
             return;
         }
 
-        // Run with live status panel
-        await AnsiConsole.Live(BuildLivePanel("Starting…"))
-            .StartAsync(async ctx =>
-            {
-                void Update(string msg, bool err = false)
+        LeaveAltBuffer();
+        try
+        {
+            await AnsiConsole.Live(BuildLivePanel("Starting…"))
+                .StartAsync(async ctx =>
                 {
-                    _log.Add(msg);
-                    if (_log.Count > 8) _log.RemoveAt(0);
-                    ctx.UpdateTarget(BuildLivePanel(msg));
-                    ctx.Refresh();
-                }
+                    void Update(string msg)
+                    {
+                        _log.Add(msg);
+                        if (_log.Count > 8) _log.RemoveAt(0);
+                        ctx.UpdateTarget(BuildLivePanel(msg));
+                        ctx.Refresh();
+                    }
 
-                try
-                {
-                    Update($"Provider: {provider.Name}  Model: {_state.Model}  FPS: {_state.Fps}");
-                    Update($"Slicing frames at {_state.Fps} FPS… (Python OpenCV)");
-                    var frames = await FrameExtractor.ExtractAsync(_state.VideoPath!, _state.Fps);
-                    Update($"Extracted {frames.Count} frames");
-                    Update($"Dispatching {frames.Count} frames to {provider.Name}/{_state.Model}…");
-                    var script = await provider.GenerateDirectorScriptAsync(frames, _state.Model, key!, _state.BaseUrl);
-                    await File.WriteAllTextAsync(_state.Output, script);
-                    Update($"Saved → {_state.Output}  ({script.Length} chars)");
-                    _status = $"Success — {_state.Output}";
-                    _isError = false;
-                }
-                catch (Exception ex)
-                {
-                    Update($"Error: {ex.Message}", err: true);
-                    _status = ex.Message;
-                    _isError = true;
-                }
-            });
+                    try
+                    {
+                        Update($"Provider: {provider.Name}  Model: {_state.Model}  FPS: {_state.Fps}");
+                        Update($"Slicing frames at {_state.Fps} FPS… (Python OpenCV)");
+                        var frames = await FrameExtractor.ExtractAsync(_state.VideoPath!, _state.Fps);
+                        Update($"Extracted {frames.Count} frames");
+                        Update($"Dispatching {frames.Count} frames to {provider.Name}/{_state.Model}…");
+                        var script = await provider.GenerateDirectorScriptAsync(frames, _state.Model, key!, _state.BaseUrl);
+                        await File.WriteAllTextAsync(_state.Output, script);
+                        Update($"Saved → {_state.Output}  ({script.Length} chars)");
+                        _status = $"Success — {_state.Output}";
+                        _isError = false;
+                    }
+                    catch (Exception ex)
+                    {
+                        Update($"Error: {ex.Message}");
+                        _status = ex.Message;
+                        _isError = true;
+                    }
+                });
 
-        AnsiConsole.WriteLine();
-        AnsiConsole.MarkupLine("[dim]Press any key to continue…[/]");
-        Console.ReadKey(true);
+            AnsiConsole.WriteLine();
+            AnsiConsole.MarkupLine("[dim]Press any key to continue…[/]");
+            Console.ReadKey(intercept: true);
+        }
+        finally
+        {
+            EnterAltBuffer();
+        }
     }
 
     private Panel BuildLivePanel(string lastMsg)
@@ -250,55 +282,37 @@ internal sealed class TuiApp
 
     private void Render()
     {
-        // Header — muted, claude/opencode style: dim + single accent
+        // In-place: home + panels + erase tail — no scroll, no flicker
+        try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
+
         var header = new Panel(new Markup("[white]frameplay[/] [dim]— model-agnostic director's script  •  Python OpenCV + vision LLM[/]"))
-            .BorderColor(Color.Grey)
-            .RoundedBorder()
-            .Expand();
-        AnsiConsole.Write(header);
-
-        // Form panel
-        var form = new Grid();
-        form.AddColumn(); // label
-        form.AddColumn(); // value
-
+            .BorderColor(Color.Grey).RoundedBorder().Expand();
+        var form = new Grid(); form.AddColumn(); form.AddColumn();
         for (int i = 0; i < _fields.Length; i++)
         {
             var isActive = i == _active;
             var label = _fields[i];
             var value = GetFieldValue(i);
             var display = isActive ? $"[black on cyan] {Markup.Escape(value)} [/]" : $"[white]{Markup.Escape(value)}[/]";
-            // dim empty values
-            if (string.IsNullOrWhiteSpace(value) && !isActive)
-                display = "[dim]—[/]";
+            if (string.IsNullOrWhiteSpace(value) && !isActive) display = "[dim]—[/]";
             var prefix = isActive ? "[cyan]›[/] " : "  ";
             var labelStyle = isActive ? "[cyan]" : "[grey]";
             form.AddRow(new Markup($"{prefix}{labelStyle}{label}[/]"), new Markup(display));
         }
-
-        var formPanel = new Panel(form)
-            .Header(" [grey]configuration[/] ", Justify.Left)
-            .BorderColor(Color.Grey)
-            .RoundedBorder()
-            .Expand();
-        AnsiConsole.Write(formPanel);
-
-        // Status bar
+        var formPanel = new Panel(form).Header(" [grey]configuration[/] ", Justify.Left).BorderColor(Color.Grey).RoundedBorder().Expand();
         var statusText = _status == null
             ? "[dim]ready — Tab/↑↓ navigate • Enter edit • Ctrl+Enter/F5 run • Esc quit[/]"
             : _isError ? $"[red]{Markup.Escape(_status)}[/]" : $"[green]{Markup.Escape(_status)}[/]";
-        var statusPanel = new Panel(new Markup(statusText))
-            .BorderColor(_isError ? Color.Red : Color.Grey)
-            .RoundedBorder()
-            .Expand();
-        AnsiConsole.Write(statusPanel);
+        var statusPanel = new Panel(new Markup(statusText)).BorderColor(_isError ? Color.Red : Color.Grey).RoundedBorder().Expand();
 
-        // Hints
+        AnsiConsole.Write(header);
+        AnsiConsole.Write(formPanel);
+        AnsiConsole.Write(statusPanel);
         AnsiConsole.MarkupLine("[dim]  video path can be quoted • fps 1-60 • provider auto-detects from model • base-url for openrouter/ollama[/]");
-        if (_log.Count > 0)
-        {
-            AnsiConsole.Write(BuildLivePanel(_log.Last()));
-        }
+        if (_log.Count > 0) AnsiConsole.Write(BuildLivePanel(_log.Last()));
+
+        // Erase leftover lines from previous taller frame
+        try { Console.Write("\x1b[J"); } catch { }
     }
 
     private string GetFieldValue(int idx) => idx switch
