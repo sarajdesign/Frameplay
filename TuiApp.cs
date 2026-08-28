@@ -692,17 +692,35 @@ internal sealed class TuiApp
         return s[..front] + "..." + s[^back..];
     }
 
+    // Ensure window is at least as wide as the art + chrome — fixes Image 1 clip
+    private void EnsureMinWidth(int requiredWidth)
+    {
+        try
+        {
+            int curW = Console.WindowWidth;
+            int curH = Console.WindowHeight;
+            int bufW = Console.BufferWidth;
+            int targetW = Math.Max(curW, requiredWidth);
+            // Buffer must be >= window
+            if (bufW < targetW)
+            {
+                try { Console.BufferWidth = targetW; } catch { }
+            }
+            if (curW < targetW)
+            {
+                try { Console.SetWindowSize(targetW, curH); } catch { try { Console.WindowWidth = targetW; } catch { } }
+            }
+        }
+        catch { }
+    }
+
     private void Render()
     {
         int winW = 0;
         try { winW = Console.WindowWidth; } catch { winW = 80; }
         if (winW < 20) winW = 80;
-        int panelWidth = Math.Max(40, Math.Min(winW - 1, 120));
-        int maxValueWidth = Math.Max(20, panelWidth - 28);
 
-        try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
-
-        // ANSI art header — loaded from ART.txt (fallback to plain), no wrap
+        // Load art first to compute required width
         string[] artLines;
         try
         {
@@ -716,16 +734,22 @@ internal sealed class TuiApp
         {
             artLines = new[] { "FRAMEPLAY" };
         }
-        // Truncate art to panel width to prevent wrap glitch (Image 1)
-        int artMaxWidth = Math.Max(20, panelWidth - 4);
-        var clippedArt = artLines.Select(l =>
-        {
-            var raw = l.TrimEnd();
-            if (raw.Length > artMaxWidth) raw = raw.Substring(0, artMaxWidth);
-            return $"[#E8D065]{Markup.Escape(raw)}[/]";
-        });
-        var artMarkup = string.Join("\n", clippedArt);
-        var subtitle = $"[#938D72]{Markup.Escape(TruncateMiddle("model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM", artMaxWidth))}[/]";
+        int artWidth = artLines.Max(l => l.TrimEnd().Length);
+        int requiredWidth = artWidth + 6; // + borders/padding
+        if (requiredWidth < 80) requiredWidth = 80;
+        if (requiredWidth > 200) requiredWidth = 200;
+        EnsureMinWidth(requiredWidth);
+        try { winW = Console.WindowWidth; } catch { }
+        if (winW < requiredWidth) winW = requiredWidth;
+
+        int panelWidth = Math.Max(requiredWidth, Math.Min(winW - 1, 200));
+        int maxValueWidth = Math.Max(20, panelWidth - 28);
+
+        try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
+
+        // No truncation — window is now wide enough, art renders fully (fixes Image 1 clipped PLAY)
+        var artMarkup = string.Join("\n", artLines.Select(l => $"[#E8D065]{Markup.Escape(l.TrimEnd())}[/]"));
+        var subtitle = $"[#938D72]model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]";
         var headerContent = artLines.Length == 1 && artLines[0] == "FRAMEPLAY"
             ? $"[#E8D065]FRAMEPLAY[/] {subtitle}"
             : artMarkup + "\n" + subtitle;
