@@ -316,8 +316,9 @@ internal class Program
         try { prov = Providers.ProviderFactory.Resolve(provider, model); }
         catch (Exception ex) { Emit("error", ex.Message); return 1; }
 
-        var key = Providers.ProviderFactory.ResolveApiKey(prov, apiKey);
-        if (string.IsNullOrWhiteSpace(key)) { Emit("error", $"{prov.Name} needs key {string.Join("/", prov.SupportedEnvVars)}"); return 1; }
+        var key = Providers.ProviderFactory.ResolveApiKey(prov, apiKey) ?? ConfigStore.GetApiKey(prov.Name) ?? ConfigStore.GetApiKey(provider ?? prov.Name);
+        if (string.IsNullOrWhiteSpace(key)) { Emit("error", $"{prov.Name} needs key {string.Join("/", prov.SupportedEnvVars)} (or set via TUI saved config at {ConfigStore.ConfigPath})"); return 1; }
+        baseUrl ??= ConfigStore.Load().BaseUrl;
 
         Emit("status", $"slicing at {fps} fps via python");
         IReadOnlyList<FrameData> frames;
@@ -359,16 +360,17 @@ internal class Program
             return 1;
         }
 
-        var resolvedKey = ProviderFactory.ResolveApiKey(provider, explicitApiKey);
+        var resolvedKey = ProviderFactory.ResolveApiKey(provider, explicitApiKey) ?? ConfigStore.GetApiKey(provider.Name) ?? ConfigStore.GetApiKey(providerName ?? provider.Name);
         // Provider-specific early feedback before expensive frame extraction
         if (string.IsNullOrWhiteSpace(resolvedKey))
         {
-            WriteError($"{provider.Name} provider requires an API key. Provide --api-key or set env var: {string.Join(" / ", provider.SupportedEnvVars)} (model={model}, provider={provider.Name})");
+            WriteError($"{provider.Name} provider requires an API key. Provide --api-key, set env var: {string.Join(" / ", provider.SupportedEnvVars)}, or save via TUI (config at {ConfigStore.ConfigPath}) (model={model}, provider={provider.Name})");
             if (!string.IsNullOrWhiteSpace(baseUrl) && baseUrl.Contains("localhost"))
                 WriteInfo("Hint: for local Ollama you can use --api-key ollama (no real key required).");
             return 1;
         }
 
+        baseUrl ??= ConfigStore.Load().BaseUrl;
         WriteInfo($"Provider: {provider.Name} | Model: {model}" + (baseUrl != null ? $" | BaseUrl: {baseUrl}" : ""));
         WriteInfo($"Processing video: {videoPath}");
         WriteInfo($"Slicing frames at {fps} FPS... (Python OpenCV core)");

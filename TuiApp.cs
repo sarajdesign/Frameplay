@@ -61,10 +61,21 @@ internal sealed class TuiApp
 
     public async Task<int> RunAsync()
     {
-        _state.Output = "scene_context.md";
+        var cfg = ConfigStore.Load();
+        _state.Output = cfg.Output ?? "scene_context.md";
         _state.Fps = 15;
-        _state.Provider = "gemini";
+        _state.Provider = !string.IsNullOrWhiteSpace(cfg.Provider) && _fallbackModels.ContainsKey(cfg.Provider) ? cfg.Provider : "gemini";
         _state.Model = "gemini-2.5-flash";
+        if (!string.IsNullOrWhiteSpace(cfg.BaseUrl)) _state.BaseUrl = cfg.BaseUrl;
+        var savedKey = ConfigStore.GetApiKey(_state.Provider);
+        if (!string.IsNullOrWhiteSpace(savedKey))
+        {
+            _state.ApiKey = savedKey;
+            _status = $"Loaded saved API key for {_state.Provider} ({savedKey[..Math.Min(4, savedKey.Length)]}****)";
+            _isError = false;
+        }
+        if (_fallbackModels.TryGetValue(_state.Provider, out var _arr) && !_arr.Contains(_state.Model))
+            _state.Model = _arr[0];
 
         var prevCursorVisible = Console.CursorVisible;
         var prevTreatCtrlC = Console.TreatControlCAsInput;
@@ -324,38 +335,71 @@ internal sealed class TuiApp
                         .AddChoices(_providerOptions)
                         .HighlightStyle(new Style(Color.Cyan1)));
                 _state.Provider = p;
-                // Reset model to first of new provider's fallback until dynamic fetch
+                var _cfg = ConfigStore.Load();
+                _cfg.Provider = p;
+                ConfigStore.Save(_cfg);
+                var _savedForProv = ConfigStore.GetApiKey(p);
+                if (!string.IsNullOrWhiteSpace(_savedForProv))
+                {
+                    _state.ApiKey = _savedForProv;
+                    _status = $"Provider {p} — loaded saved key {_savedForProv[..Math.Min(4, _savedForProv.Length)]}****";
+                    _isError = false;
+                }
+                else
+                {
+                    // keep current in-memory key if it was for this provider, else clear
+                    _status = $"Provider set to {p} — configure API Key / Base URL below";
+                    _isError = false;
+                }
                 if (_fallbackModels.TryGetValue(p, out var arr) && !arr.Contains(_state.Model))
                     _state.Model = arr[0];
                 _dynamicModels = null;
                 _modelFetchStatus = null;
-                _status = $"Provider set to {p} — configure API Key / Base URL below";
-                _isError = false;
             }
             else if (fieldName.Contains("API Key"))
             {
                 var k = AnsiConsole.Prompt(
-                    new TextPrompt<string>("API key (leave empty to use env)")
+                    new TextPrompt<string>("API key (leave empty to use env/clear saved)")
                         .PromptStyle("grey")
                         .AllowEmpty()
                         .Secret());
                 if (string.IsNullOrWhiteSpace(k))
                 {
+                    var hadSaved = ConfigStore.GetApiKey(_state.Provider) != null;
                     _state.ApiKey = null;
-                    _status = "API key cleared — using env";
+                    if (hadSaved)
+                    {
+                        var doClear = AnsiConsole.Confirm($"Remove saved API key for '{_state.Provider}' at {ConfigStore.ConfigPath}?", defaultValue: true);
+                        if (doClear)
+                        {
+                            ConfigStore.ClearApiKey(_state.Provider);
+                            _status = "API key cleared — saved key removed";
+                        }
+                        else _status = "API key cleared for session — saved key kept";
+                    }
+                    else _status = "API key cleared — using env";
                     _isError = false;
                 }
                 else
                 {
                     _state.ApiKey = k.Trim();
-                    var shown = _state.ApiKey.Length <= 4 ? _state.ApiKey : _state.ApiKey[..4] + new string('*', Math.Min(12, _state.ApiKey.Length - 4));
-                    _status = $"API key saved {shown} ({_state.ApiKey.Length} chars) — validating…";
+                    var shown = _state.ApiKey.Length <= 4 ? new string('*', _state.ApiKey.Length) : _state.ApiKey[..4] + new string('*', Math.Min(12, _state.ApiKey.Length - 4));
+                    // Offer to persist
+                    var save = AnsiConsole.Confirm($"Save API key for '{_state.Provider}' persistently to {ConfigStore.ConfigPath}?", defaultValue: true);
+                    if (save)
+                    {
+                        ConfigStore.SetApiKey(_state.Provider, _state.ApiKey);
+                        _status = $"API key saved {shown} ({_state.ApiKey.Length} chars) — persisted to config ✓";
+                    }
+                    else
+                    {
+                        _status = $"API key set {shown} ({_state.ApiKey.Length} chars) — session only — validating…";
+                    }
                     _isError = false;
-                    // Validate immediately
                     var (ok, msg, models) = await ProviderFactory.ValidateAndListModelsAsync(_state.Provider, _state.ApiKey, _state.BaseUrl);
                     if (ok)
                     {
-                        _status = msg;
+                        _status = save ? $"{msg} — saved" : msg;
                         _isError = false;
                         if (models != null && models.Count > 0)
                         {
@@ -374,7 +418,10 @@ internal sealed class TuiApp
             {
                 var u = PromptText("Base URL (empty = default)", _state.BaseUrl ?? "", "e.g. http://localhost:11434 (custom) or https://api.openai.com");
                 _state.BaseUrl = string.IsNullOrWhiteSpace(u) ? null : u.Trim();
-                _status = string.IsNullOrWhiteSpace(_state.BaseUrl) ? "Base URL cleared (default)" : $"Base URL set to {_state.BaseUrl}";
+                var _cfg2 = ConfigStore.Load();
+                _cfg2.BaseUrl = _state.BaseUrl;
+                ConfigStore.Save(_cfg2);
+                _status = string.IsNullOrWhiteSpace(_state.BaseUrl) ? "Base URL cleared (default) — saved" : $"Base URL set to {_state.BaseUrl} — saved";
                 _isError = false;
                 _dynamicModels = null;
             }
@@ -421,7 +468,10 @@ internal sealed class TuiApp
                 if (!string.IsNullOrWhiteSpace(o))
                 {
                     _state.Output = o.Trim();
-                    _status = $"Output set to {_state.Output}";
+                    var _cfg3 = ConfigStore.Load();
+                    _cfg3.Output = _state.Output;
+                    ConfigStore.Save(_cfg3);
+                    _status = $"Output set to {_state.Output} — saved";
                     _isError = false;
                 }
             }
