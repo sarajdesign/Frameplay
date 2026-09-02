@@ -158,6 +158,138 @@ internal static class FrameExtractor
     }
 }
 
+internal sealed record TegExtractResult(IReadOnlyList<FrameData> Frames, System.Text.Json.JsonElement Graph, string AssetDirectory, int AssetCount);
+
+internal static class TegExtractor
+{
+    public static async Task<TegExtractResult> ExtractAsync(string videoPath, int fps, CancellationToken ct = default)
+    {
+        // fps is compat alias for coarse_samples_per_second (plan.md:73)
+        string assetDir = Path.Combine(Path.GetTempPath(), "frameplay_teg_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(assetDir);
+
+        string helper = ResolveTegHelperPath();
+        string[] pythonCandidates = ["python", "python3"];
+        Exception? lastEx = null;
+        foreach (var pythonExe in pythonCandidates)
+        {
+            try
+            {
+                return await TryExtractTegAsync(pythonExe, helper, videoPath, fps, assetDir, ct);
+            }
+            catch (Exception ex) when (ex.Message.Contains("not found") || ex.Message.Contains("No such file"))
+            {
+                lastEx = ex;
+                continue;
+            }
+        }
+        throw new InvalidOperationException($"Failed to invoke TEG bridge. Tried: {string.Join(", ", pythonCandidates)}. Last error: {lastEx?.Message}", lastEx);
+    }
+
+    private static string ResolveTegHelperPath()
+    {
+        string[] candidates =
+        [
+            Path.Combine(AppContext.BaseDirectory, "teg_bridge.py"),
+            Path.Combine(Directory.GetCurrentDirectory(), "teg_bridge.py"),
+            Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "teg_bridge.py"),
+        ];
+        foreach (var p in candidates)
+        {
+            var full = Path.GetFullPath(p);
+            if (File.Exists(full)) return full;
+        }
+        return Path.Combine(Directory.GetCurrentDirectory(), "teg_bridge.py");
+    }
+
+    private static async Task<TegExtractResult> TryExtractTegAsync(string pythonExe, string helperPath, string videoPath, int fps, string assetDir, CancellationToken ct)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = pythonExe,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        psi.ArgumentList.Add(helperPath);
+        psi.ArgumentList.Add(videoPath);
+        psi.ArgumentList.Add("--asset-dir");
+        psi.ArgumentList.Add(assetDir);
+        psi.ArgumentList.Add("--fps");
+        psi.ArgumentList.Add(fps.ToString());
+        using var proc = new Process { StartInfo = psi };
+        try
+        {
+            if (!proc.Start())
+                throw new InvalidOperationException($"Failed to start {pythonExe}");
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 2)
+        {
+            throw new InvalidOperationException($"Python executable '{pythonExe}' not found", ex);
+        }
+
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        await proc.WaitForExitAsync(ct);
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
+
+        if (!string.IsNullOrWhiteSpace(stderr))
+        {
+            if (proc.ExitCode == 0)
+                Console.Error.WriteLine(stderr.Trim());
+            else
+                Console.Error.WriteLine($"[teg] {stderr.Trim()}");
+        }
+
+        if (proc.ExitCode != 0)
+            throw new InvalidOperationException($"teg_bridge.py failed (exit {proc.ExitCode}): {stderr.Trim()} stdout: {stdout.Trim()}");
+
+        if (string.IsNullOrWhiteSpace(stdout))
+            throw new InvalidOperationException($"teg_bridge.py produced no output. stderr: {stderr}");
+
+        using var doc = JsonDocument.Parse(stdout);
+        var root = doc.RootElement;
+        if (!root.TryGetProperty("graph", out var graphEl))
+            throw new InvalidOperationException("TEG bridge output missing 'graph'");
+
+        // Clone graph for retention
+        var graphClone = graphEl.Clone();
+
+        // Load assets from graph and read PNG bytes
+        var frames = new List<FrameData>();
+        if (root.TryGetProperty("assets", out var assetsEl))
+        {
+            foreach (var a in assetsEl.EnumerateArray())
+            {
+                var path = a.TryGetProperty("path", out var pEl) ? pEl.GetString() : null;
+                var ts = a.TryGetProperty("timestamp_s", out var tsEl) ? tsEl.GetDouble() : 0;
+                if (string.IsNullOrWhiteSpace(path)) continue;
+                var fullPath = Path.Combine(assetDir, path);
+                if (!File.Exists(fullPath))
+                {
+                    Console.Error.WriteLine($"[teg] asset missing: {fullPath}");
+                    continue;
+                }
+                var bytes = await File.ReadAllBytesAsync(fullPath, ct);
+                var tsMs = (int)Math.Round(ts * 1000);
+                frames.Add(new FrameData(tsMs, bytes));
+            }
+        }
+
+        // Also ensure graph assets are sorted by timestamp for provider order
+        frames = frames.OrderBy(f => f.TimestampMs).ToList();
+
+        if (frames.Count == 0)
+            throw new InvalidOperationException("TEG produced no keyframes");
+
+        return new TegExtractResult(frames, graphClone, assetDir, frames.Count);
+    }
+}
+
 internal class Program
 {
     static async Task<int> Main(string[] args)
@@ -201,8 +333,8 @@ internal class Program
 
         var fpsOption = new Option<int>(
             name: "--fps",
-            description: "Target frame rate extraction frequency.",
-            getDefaultValue: () => 15);
+            description: "Coarse samples per second for local TEG (0 = native FPS, LLM still only keyframes).",
+            getDefaultValue: () => 0);
 
         var modelOption = new Option<string>(
             name: "--model",
@@ -288,7 +420,8 @@ internal class Program
     {
         // Minimal manual parse for --json headless (used by TS addon engine.ts)
         // Expected: <video> [--fps N] [--model M] [--provider P] [--api-key K] [--base-url U] [--output O]
-        string? video = null; int fps = 15; string model = "gemini-2.5-flash"; string? provider = null; string? apiKey = null; string? baseUrl = null; string output = "scene_context.md";
+        // fps 0 = native FPS (local full-granularity)
+        string? video = null; int fps = 0; string model = "gemini-2.5-flash"; string? provider = null; string? apiKey = null; string? baseUrl = null; string output = "scene_context.md";
         for (int i = 0; i < filteredArgs.Length; i++)
         {
             var a = filteredArgs[i];
@@ -320,17 +453,36 @@ internal class Program
         if (string.IsNullOrWhiteSpace(key)) { Emit("error", $"{prov.Name} needs key {string.Join("/", prov.SupportedEnvVars)} (or set via TUI saved config at {ConfigStore.ConfigPath})"); return 1; }
         baseUrl ??= ConfigStore.Load().BaseUrl;
 
-        Emit("status", $"slicing at {fps} fps via python");
-        IReadOnlyList<FrameData> frames;
-        try { frames = await FrameExtractor.ExtractAsync(video, fps); Emit("progress", $"extracted {frames.Count} frames", new Dictionary<string, object> { ["frames"] = frames.Count }); }
+        var fpsLabel = fps == 0 ? "native" : $"{fps} c/s";
+        Emit("status", $"TEG at {fpsLabel} via python (MP4→Temporal Evidence Graph) — local native, LLM only keyframes");
+        TegExtractResult teg;
+        try
+        {
+            teg = await TegExtractor.ExtractAsync(video, fps);
+            Emit("progress", $"TEG {teg.AssetCount} keyframes (local {fpsLabel}, graph {teg.Graph.GetProperty("graph_id").GetString()})", new Dictionary<string, object> { ["frames"] = teg.AssetCount, ["keyframes"] = teg.AssetCount });
+            // Emit graph for TS addon / debugging (ndjson)
+            Emit("graph", $"TEG {teg.Graph.GetProperty("graph_id").GetString()}", new Dictionary<string, object> { ["graph"] = teg.Graph, ["assets"] = teg.AssetCount });
+        }
         catch (Exception ex) { Emit("error", ex.Message); return 1; }
 
-        Emit("status", $"dispatching {frames.Count} frames to {prov.Name}/{model}");
+        var frames = teg.Frames;
+        Emit("status", $"dispatching {frames.Count} keyframes + TEG graph to {prov.Name}/{model} (local was {fpsLabel})");
         string script;
-        try { script = await prov.GenerateDirectorScriptAsync(frames, model, key!, baseUrl); }
-        catch (Exception ex) { Emit("error", ex.Message); return 1; }
+        int promptTokens = 0, completionTokens = 0;
+        string graphJson = teg.Graph.GetRawText();
+        try
+        {
+            var res = await prov.GenerateDirectorScriptWithMetricsAsync(frames, model, key!, baseUrl, graphJson);
+            script = res.script;
+            promptTokens = res.promptTokens;
+            completionTokens = res.completionTokens;
+            Emit("tokens", $"prompt {promptTokens} → completion {completionTokens}", new Dictionary<string, object> { ["promptTokens"] = promptTokens, ["completionTokens"] = completionTokens, ["totalTokens"] = promptTokens+completionTokens, ["graphChars"] = graphJson.Length });
+            script += $"\n\n<!-- TEG tokens: prompt {promptTokens} completion {completionTokens} total {promptTokens+completionTokens} graph {graphJson.Length} chars -->";
+        }
+        catch (Exception ex) { Emit("error", ex.Message); try { if (Directory.Exists(teg.AssetDirectory)) Directory.Delete(teg.AssetDirectory, true); } catch { } return 1; }
+        try { if (Directory.Exists(teg.AssetDirectory)) Directory.Delete(teg.AssetDirectory, true); } catch { }
 
-        try { await File.WriteAllTextAsync(output, script); Emit("done", $"saved {output}", new Dictionary<string, object> { ["output"] = output, ["chars"] = script.Length }); }
+        try { await File.WriteAllTextAsync(output, script); Emit("done", $"saved {output}", new Dictionary<string, object> { ["output"] = output, ["chars"] = script.Length, ["promptTokens"] = promptTokens, ["completionTokens"] = completionTokens }); }
         catch (Exception ex) { Emit("error", ex.Message); return 1; }
         return 0;
     }
@@ -343,9 +495,9 @@ internal class Program
             return 1;
         }
 
-        if (fps <= 0)
+        if (fps < 0)
         {
-            WriteError($"--fps must be > 0 (got {fps})");
+            WriteError($"--fps must be >= 0 (0=native, got {fps})");
             return 1;
         }
 
@@ -373,32 +525,69 @@ internal class Program
         baseUrl ??= ConfigStore.Load().BaseUrl;
         WriteInfo($"Provider: {provider.Name} | Model: {model}" + (baseUrl != null ? $" | BaseUrl: {baseUrl}" : ""));
         WriteInfo($"Processing video: {videoPath}");
-        WriteInfo($"Slicing frames at {fps} FPS... (Python OpenCV core)");
+        var fpsLabel2 = fps == 0 ? "native FPS (local full-granularity, LLM still only keyframes)" : $"{fps} c/s";
+        WriteInfo($"TEG at {fpsLabel2} — MP4 → Temporal Evidence Graph (Python PyAV/OpenCV, budget 35)...");
+        WriteInfo($"--fps alias for AnalysisConfig.coarse_samples_per_second (0=native, 4=web default)");
 
-        IReadOnlyList<FrameData> frames;
+        TegExtractResult teg;
         try
         {
-            frames = await FrameExtractor.ExtractAsync(videoPath, fps);
+            teg = await TegExtractor.ExtractAsync(videoPath, fps);
         }
         catch (Exception ex)
         {
-            WriteError($"Error slicing video: {ex.Message}");
-            return 1;
+            WriteError($"Error building TEG: {ex.Message}");
+            // Fallback to legacy extractor for debugging
+            WriteInfo("Attempting legacy frame_extractor fallback...");
+            try
+            {
+                var legacyFrames = await FrameExtractor.ExtractAsync(videoPath, fps);
+                WriteSuccess($"Legacy fallback extracted {legacyFrames.Count} frames (TEG failed).");
+                teg = new TegExtractResult(legacyFrames, JsonDocument.Parse("{\"graph_id\":\"legacy_fallback\"}").RootElement.Clone(), "", legacyFrames.Count);
+            }
+            catch (Exception ex2)
+            {
+                WriteError($"Legacy fallback also failed: {ex2.Message}");
+                return 1;
+            }
         }
 
-        WriteSuccess($"Extracted {frames.Count} frames sequentially.");
-        WriteInfo("Packaging frame timeline payload...");
-
-        string script;
+        var frames = teg.Frames;
+        // Log graph summary
         try
         {
-            script = await provider.GenerateDirectorScriptAsync(frames, model, resolvedKey!, baseUrl);
+            var gid = teg.Graph.TryGetProperty("graph_id", out var gEl) ? gEl.GetString() : "unknown";
+            var nodes = teg.Graph.TryGetProperty("nodes", out var nEl) ? nEl.GetArrayLength() : 0;
+            WriteInfo($"TEG graph {gid} — {teg.AssetCount} keyframes, {nodes} nodes (shots/observations/events)");
+            WriteInfo($"Assets retained at: {teg.AssetDirectory}");
+        }
+        catch { }
+
+        WriteSuccess($"TEG extracted {frames.Count} keyframes (vs ~{Math.Ceiling(new FileInfo(videoPath).Length / 18000.0)} legacy frames).");
+        WriteInfo("Packaging TEG evidence package for LLM (graph + PNGs)...");
+
+        string script;
+        int promptTokens = 0, completionTokens = 0;
+        string graphJson = teg.Graph.GetRawText();
+        try
+        {
+            var res = await provider.GenerateDirectorScriptWithMetricsAsync(frames, model, resolvedKey!, baseUrl, graphJson);
+            script = res.script;
+            promptTokens = res.promptTokens;
+            completionTokens = res.completionTokens;
+            WriteInfo($"Tokens: prompt {promptTokens} → completion {completionTokens} (total {promptTokens+completionTokens})");
+            // Append token footer to scene_context.md for later optimization
+            script += $"\n\n<!-- TEG tokens: prompt {promptTokens} completion {completionTokens} total {promptTokens+completionTokens} graph {graphJson.Length} chars -->";
         }
         catch (Exception ex)
         {
             WriteError($"API Execution Failed ({provider.Name}/{model}): {ex.Message}");
+            // Cleanup temp assets unless keeping
+            try { if (Directory.Exists(teg.AssetDirectory)) Directory.Delete(teg.AssetDirectory, true); } catch { }
             return 1;
         }
+        // Cleanup temp assets (default delete, keep if needed for debugging)
+        try { if (Directory.Exists(teg.AssetDirectory)) Directory.Delete(teg.AssetDirectory, true); } catch { }
 
         try
         {

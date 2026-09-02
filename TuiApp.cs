@@ -32,6 +32,7 @@ internal sealed class TuiApp
     private string _dropBuffer = "";
     private DateTime _lastDropChar = DateTime.MinValue;
     private List<string>? _dynamicModels = null;
+    private Dictionary<string, (bool ok, string detail)>? _modelProbe = null;
     private string? _modelFetchStatus = null;
     private int _prevWidth = 0;
     private int _prevHeight = 0;
@@ -51,21 +52,33 @@ internal sealed class TuiApp
     private static Color Muted => new Color(147, 141, 114);
     private static Color DarkBg => new Color(62, 59, 43);
 
+    // TEG preview state (Phase 4)
+    private string? _tegSummary = null;
+    private List<string> _tegShots = new();
+    private List<string> _tegEvents = new();
+    private List<string> _tegWarnings = new();
+    private int _tegAssetCount = 0;
+
     private string[] CurrentFields
     {
         get
         {
-            return ["Video", "FPS", "Provider", "  ↳ API Key", "  ↳ Base URL", "Model", "Output", "Drop MP4", "Logs"];
+            return ["Video", "FPS (c/s)", "TEG Passes", "Keyframe Budget", "Hard Limit", "Hard Cut Thr", "Gradual Thr", "Provider", "  ↳ API Key", "  ↳ Base URL", "Model", "Output", "Drop MP4", "Logs"];
         }
     }
     private bool IsRunActive => _active == CurrentFields.Length;
-    private bool IsSubField(int idx) => idx == 3 || idx == 4;
+    private bool IsSubField(int idx) => idx == 8 || idx == 9;
 
     public async Task<int> RunAsync()
     {
         var cfg = ConfigStore.Load();
         _state.Output = cfg.Output ?? "scene_context.md";
-        _state.Fps = cfg.Fps ?? 15;
+        _state.Fps = cfg.Fps ?? 0;
+        _state.TegPasses = cfg.TegPasses ?? 2;
+        _state.KeyframeBudget = cfg.KeyframeBudget ?? 0;
+        _state.HardKeyframeLimit = cfg.HardKeyframeLimit ?? 0;
+        _state.HardCutThreshold = cfg.HardCutThreshold ?? 0.35;
+        _state.GradualChangeThreshold = cfg.GradualChangeThreshold ?? 0.12;
         _state.Provider = !string.IsNullOrWhiteSpace(cfg.Provider) && _fallbackModels.ContainsKey(cfg.Provider) ? cfg.Provider : "gemini";
         _state.Model = !string.IsNullOrWhiteSpace(cfg.Model) ? cfg.Model : "gemini-2.5-flash";
         if (!string.IsNullOrWhiteSpace(cfg.BaseUrl)) _state.BaseUrl = cfg.BaseUrl;
@@ -349,19 +362,70 @@ internal sealed class TuiApp
             }
             else if (fieldName.Contains("FPS"))
             {
-                var fpsStr = PromptText("FPS (1-60)", _state.Fps.ToString(), "e.g. 15");
-                if (int.TryParse(fpsStr, out var fps) && fps is >= 1 and <= 60)
+                var fpsStr = PromptText("FPS (c/s) 0=native 1-60 (TEG coarse, 0=native full FPS)", _state.Fps.ToString(), "e.g. 0 (native) or 4");
+                if (int.TryParse(fpsStr, out var fps) && fps is >= 0 and <= 60)
                 {
                     _state.Fps = fps;
-                    if (AnsiConsole.Confirm($"Save FPS={fps} persistently?", defaultValue: false))
+                    var label = fps == 0 ? "Native" : $"{fps} c/s";
+                    if (AnsiConsole.Confirm($"Save FPS={label} persistently?", defaultValue: false))
                     {
                         var c = ConfigStore.Load(); c.Fps = fps; ConfigStore.Save(c);
-                        _status = $"FPS set to {fps} — saved";
+                        _status = $"FPS set to {label} — saved";
                     }
-                    else _status = $"FPS set to {fps} (session)";
+                    else _status = $"FPS set to {label} (session)";
                     _isError = false;
                 }
-                else if (fpsStr != null) { _status = "FPS must be 1-60"; _isError = true; }
+                else if (fpsStr != null) { _status = "FPS must be 0-60 (0=native)"; _isError = true; }
+            }
+            else if (fieldName == "TEG Passes")
+            {
+                var s = PromptText("TEG Passes (1-5, 2=verify default)", _state.TegPasses.ToString(), "e.g. 2");
+                if (int.TryParse(s, out var v) && v is >= 1 and <= 5)
+                {
+                    _state.TegPasses = v;
+                    if (AnsiConsole.Confirm($"Save Passes={v} persistently?", defaultValue: false))
+                    {
+                        var c = ConfigStore.Load(); c.TegPasses = v; ConfigStore.Save(c);
+                        _status = $"Passes set to {v} — saved";
+                    }
+                    else _status = $"Passes set to {v} (session)";
+                    _isError = false;
+                }
+                else if (s != null) { _status = "Passes must be 1-5"; _isError = true; }
+            }
+            else if (fieldName == "Keyframe Budget")
+            {
+                var bStr = PromptText("Keyframe Budget (0=disabled, 5-200 soft)", _state.KeyframeBudget.ToString(), "e.g. 0 (unlimited) or 40");
+                if (int.TryParse(bStr, out var b) && b is >= 0 and <= 200)
+                {
+                    _state.KeyframeBudget = b;
+                    var label = b==0 ? "Disabled" : $"{b} soft";
+                    if (AnsiConsole.Confirm($"Save Budget={label} persistently?", defaultValue: false))
+                    {
+                        var c = ConfigStore.Load(); c.KeyframeBudget = b; ConfigStore.Save(c);
+                        _status = $"Budget set to {label} — saved";
+                    }
+                    else _status = $"Budget set to {label} (session)";
+                    _isError = false;
+                }
+                else if (bStr != null) { _status = "Budget must be 0-200 (0=disabled)"; _isError = true; }
+            }
+            else if (fieldName == "Hard Limit")
+            {
+                var s = PromptText("Hard Limit (0=disabled, 10-500)", _state.HardKeyframeLimit.ToString(), "e.g. 0 (unlimited) or 100");
+                if (int.TryParse(s, out var v) && v is >= 0 and <= 500)
+                {
+                    _state.HardKeyframeLimit = v;
+                    var label = v==0 ? "Disabled" : $"{v} hard";
+                    if (AnsiConsole.Confirm($"Save Hard={label} persistently?", defaultValue: false))
+                    {
+                        var c = ConfigStore.Load(); c.HardKeyframeLimit = v; ConfigStore.Save(c);
+                        _status = $"Hard set to {label} — saved";
+                    }
+                    else _status = $"Hard set to {label} (session)";
+                    _isError = false;
+                }
+                else if (s != null) { _status = "Hard must be 0-500 (0=disabled)"; _isError = true; }
             }
             else if (fieldName == "Provider")
             {
@@ -437,7 +501,9 @@ internal sealed class TuiApp
                         if (models != null && models.Count > 0)
                         {
                             _dynamicModels = models;
+                            _modelProbe = null;
                             _modelFetchStatus = $"{models.Count} models loaded";
+                            _status = save ? $"{msg} — saved" : msg;
                         }
                     }
                     else
@@ -627,14 +693,50 @@ internal sealed class TuiApp
 
                     try
                     {
-                        Update($"Provider: {provider.Name}  Model: {_state.Model}  FPS: {_state.Fps}");
-                        Update($"Slicing frames at {_state.Fps} FPS… (Python OpenCV)");
-                        var frames = await FrameExtractor.ExtractAsync(_state.VideoPath!, _state.Fps);
-                        Update($"Extracted {frames.Count} frames");
-                        Update($"Dispatching {frames.Count} frames to {provider.Name}/{_state.Model}…");
-                        var script = await provider.GenerateDirectorScriptAsync(frames, _state.Model, key!, _state.BaseUrl);
+                        var fpsLabel = _state.Fps == 0 ? "Native" : $"{_state.Fps} c/s";
+                        Update($"Provider: {provider.Name}  Model: {_state.Model}  FPS: {fpsLabel} (TEG local native, LLM only keyframes)");
+                        Update($"TEG — MP4→Temporal Evidence Graph… (Python PyAV/OpenCV, local {fpsLabel})");
+                        var teg = await TegExtractor.ExtractAsync(_state.VideoPath!, _state.Fps);
+                        var frames = teg.Frames;
+                        try
+                        {
+                            var gid = teg.Graph.TryGetProperty("graph_id", out var ge) ? ge.GetString() : "?";
+                            var nodes = teg.Graph.TryGetProperty("nodes", out var ne) ? ne.GetArrayLength() : 0;
+                            var assets = teg.AssetCount;
+                            Update($"TEG {gid} — {assets} keyframes, graph {nodes} nodes");
+                            _tegSummary = $"{gid} · {assets} kf · {nodes} nodes";
+                            _tegShots.Clear(); _tegEvents.Clear(); _tegWarnings.Clear(); _tegAssetCount = assets;
+                            if (teg.Graph.TryGetProperty("nodes", out var nds))
+                            {
+                                foreach (var n in nds.EnumerateArray())
+                                {
+                                    if (n.TryGetProperty("type", out var t) && t.GetString()=="shot")
+                                    {
+                                        var tm = n.GetProperty("time");
+                                        _tegShots.Add($"{n.GetProperty("id").GetString()} [{tm.GetProperty("start_s").GetDouble():0.00}-{tm.GetProperty("end_s").GetDouble():0.00}]");
+                                    }
+                                    else if (t.GetString()=="event_candidate")
+                                    {
+                                        _tegEvents.Add($"{n.GetProperty("id").GetString()} {n.GetProperty("event_kind").GetString()} [{n.GetProperty("time").GetProperty("start_s").GetDouble():0.00}-{n.GetProperty("time").GetProperty("end_s").GetDouble():0.00}]");
+                                    }
+                                }
+                            }
+                            if (teg.Graph.TryGetProperty("coverage", out var cov) && cov.TryGetProperty("warnings", out var warns))
+                            {
+                                foreach (var w in warns.EnumerateArray())
+                                    _tegWarnings.Add($"{w.GetProperty("code").GetString()}: {w.GetProperty("message").GetString()}");
+                            }
+                        }
+                        catch { }
+                        Update($"Extracted {frames.Count} keyframes (TEG)");
+                        var graphJsonForLlm = teg.Graph.GetRawText();
+                        Update($"Dispatching {frames.Count} keyframes + TEG graph ({graphJsonForLlm.Length} chars) to {provider.Name}/{_state.Model}…");
+                        var (script, promptTokens, completionTokens) = await provider.GenerateDirectorScriptWithMetricsAsync(frames, _state.Model, key!, _state.BaseUrl, graphJsonForLlm);
+                        Update($"Tokens: prompt {promptTokens} → completion {completionTokens} (total {promptTokens+completionTokens})");
+                        // Append token footer for later optimization
+                        script += $"\n\n<!-- TEG tokens: prompt {promptTokens} completion {completionTokens} total {promptTokens+completionTokens} graph {graphJsonForLlm.Length} chars -->";
                         await File.WriteAllTextAsync(_state.Output, script);
-                        Update($"Saved → {_state.Output}  ({script.Length} chars)");
+                        Update($"Saved → {_state.Output}  ({script.Length} chars)  Tokens {promptTokens}/{completionTokens}");
                         _status = $"Success — {_state.Output}";
                         _isError = false;
                         // Auto-open transcript.md / output in default app (Windows explorer / VS Code, etc.)
@@ -757,8 +859,8 @@ internal sealed class TuiApp
         try { Console.SetCursorPosition(0, 0); } catch { AnsiConsole.Clear(); }
 
         var headerContent = artLines.Length == 1 && artLines[0] == "FRAMEPLAY"
-            ? $"[#E8D065]FRAMEPLAY[/] [#938D72]— model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]"
-            : string.Join("\n", artLines.Select(l => $"[#E8D065]{Markup.Escape(l.TrimEnd())}[/]")) + $"\n\n[#938D72]model-agnostic animation MP4 to LLM context generator  •  Python OpenCV + vision LLM[/]";
+            ? $"[#E8D065]FRAMEPLAY[/] [#938D72]— MP4 → Temporal Evidence Graph → LLM context • Python TEG (PyAV/OpenCV + Farneback) + vision LLM[/]"
+            : string.Join("\n", artLines.Select(l => $"[#E8D065]{Markup.Escape(l.TrimEnd())}[/]")) + $"\n\n[#938D72]MP4 → Temporal Evidence Graph → LLM context • Python TEG (PyAV/OpenCV) + vision LLM[/]";
         var header = new Panel(new Markup(headerContent))
             .BorderColor(Muted).RoundedBorder().Expand();
         var form = new Grid(); form.AddColumn(); form.AddColumn();
@@ -822,6 +924,33 @@ internal sealed class TuiApp
         AnsiConsole.Write(header);
         AnsiConsole.Write(formPanel);
         AnsiConsole.Write(runPanel);
+
+        // TEG preview (Phase 4)
+        if (_tegSummary != null)
+        {
+            var tegLines = new List<string>();
+            tegLines.Add($"[white]{Markup.Escape(_tegSummary)}[/]  [dim]budget {_state.KeyframeBudget}  hard {_state.HardCutThreshold:0.00} gradual {_state.GradualChangeThreshold:0.00}[/]");
+            if (_tegShots.Count > 0) tegLines.Add($"[grey]shots:[/] [white]{Markup.Escape(string.Join("  ", _tegShots.Take(6)))}[/]{(_tegShots.Count>6 ? $" [dim]+{_tegShots.Count-6} more[/]" : "")}");
+            if (_tegEvents.Count > 0) tegLines.Add($"[grey]events:[/] [white]{Markup.Escape(string.Join("  ", _tegEvents.Take(5)))}[/]{(_tegEvents.Count>5 ? $" [dim]+{_tegEvents.Count-5} more[/]" : "")}");
+            if (_tegWarnings.Count > 0) tegLines.Add($"[yellow]warnings:[/] [white]{Markup.Escape(string.Join(" | ", _tegWarnings))}[/]");
+            else tegLines.Add($"[grey]warnings: none[/]");
+            tegLines.Add($"[grey]keyframes:[/] [white]{_tegAssetCount} PNGs[/] [dim](%TEMP%\frameplay_teg_* retains full-res for LLM)[/]");
+            var tegPanel = new Panel(new Markup(string.Join("\n", tegLines)))
+                .Header(" [#E8D065]TEG preview[/] — Temporal Evidence Graph ", Justify.Left)
+                .BorderColor(Accent)
+                .RoundedBorder()
+                .Expand();
+            AnsiConsole.Write(tegPanel);
+        }
+        else
+        {
+            var tegEmpty = new Panel(new Markup("[dim]no TEG yet — Run to generate graph + keyframes (MP4→TEG)[/]"))
+                .Header(" [#938D72]TEG preview[/] ", Justify.Left)
+                .BorderColor(Muted)
+                .RoundedBorder()
+                .Expand();
+            AnsiConsole.Write(tegEmpty);
+        }
         AnsiConsole.Write(dropPanel);
         AnsiConsole.Write(statusPanel);
 
@@ -880,7 +1009,12 @@ internal sealed class TuiApp
     {
         var field = CurrentFields[idx];
         if (field == "Video") return string.IsNullOrWhiteSpace(_state.VideoPath) ? "" : _state.VideoPath;
-        if (field.Contains("FPS")) return _state.Fps.ToString();
+        if (field.Contains("FPS")) return _state.Fps == 0 ? "Native (TEG, local full FPS)" : $"{_state.Fps} c/s (TEG)";
+        if (field == "TEG Passes") return $"{_state.TegPasses} {( _state.TegPasses==1 ? "(single)" : _state.TegPasses==2 ? "(verify default)" : "(refine)")}";
+        if (field == "Keyframe Budget") return _state.KeyframeBudget == 0 ? "Disabled (no cap)" : $"{_state.KeyframeBudget} soft";
+        if (field == "Hard Limit") return _state.HardKeyframeLimit == 0 ? "Disabled (no cap)" : $"{_state.HardKeyframeLimit} hard";
+        if (field.Contains("Hard Cut")) return _state.HardCutThreshold.ToString("0.00");
+        if (field.Contains("Gradual")) return _state.GradualChangeThreshold.ToString("0.00");
         if (field == "Provider") return _state.Provider;
         if (field.Contains("API Key"))
         {
@@ -915,7 +1049,12 @@ internal sealed class TuiApp
     private sealed class TuiState
     {
         public string? VideoPath { get; set; }
-        public int Fps { get; set; } = 15;
+        public int Fps { get; set; } = 0;
+        public int TegPasses { get; set; } = 2;
+        public int KeyframeBudget { get; set; } = 0;
+        public int HardKeyframeLimit { get; set; } = 0;
+        public double HardCutThreshold { get; set; } = 0.35;
+        public double GradualChangeThreshold { get; set; } = 0.12;
         public string Provider { get; set; } = "gemini";
         public string Model { get; set; } = "gemini-2.5-flash";
         public string? ApiKey { get; set; }

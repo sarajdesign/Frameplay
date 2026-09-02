@@ -33,7 +33,8 @@ flowchart LR
 ```
 
 **Data flow:**
-```
+
+```text
 User → TUI (form) → spawn( headless --json [args] ) → stdout: ndjson → TUI renders Live
                                     stderr: human logs (not parsed)
 ```
@@ -45,6 +46,7 @@ User → TUI (form) → spawn( headless --json [args] ) → stdout: ndjson → T
 Add a flag that makes the CLI emit one JSON object per line on `stdout`. Human-readable progress stays on `stderr` so `stdout` remains pure and parseable.
 
 **Example (C#):**
+
 ```cs
 // Inside your headless RunJsonAsync / main --json path:
 void Emit(string type, string msg, object? extra = null) {
@@ -60,6 +62,7 @@ Emit("done", $"saved {output}", new Dictionary<string,object>{["output"]=output,
 ```
 
 **Event types (adapt to your domain):**
+
 ```json
 {"type":"status","msg":"slicing at 15 fps"}
 {"type":"progress","msg":"extracted 12 items","count":12}
@@ -68,6 +71,7 @@ Emit("done", $"saved {output}", new Dictionary<string,object>{["output"]=output,
 ```
 
 **Rules:**
+
 - `stdout` = pure `ndjson` (`readline` / `JSON.parse` per line, no other writes).
 - `stderr` = human logs (`Extracted 12`, `Dispatching…`) — keeps `stdout` clean.
 - Any `Console.WriteLine("Dispatching…")` that would pollute `ndjson` must go to `stderr` when `--json` is active.
@@ -79,6 +83,7 @@ Emit("done", $"saved {output}", new Dictionary<string,object>{["output"]=output,
 The headless binary discovers the optional `TS` addon at runtime. No hard dependency.
 
 **Pattern (C#):**
+
 ```cs
 static bool TryResolveAddon(string? explicitPath, out string addonPath, out string kind) {
   if (!string.IsNullOrWhiteSpace(explicitPath) && TryClassify(explicitPath, out kind)) { addonPath = explicitPath; return true; }
@@ -106,6 +111,7 @@ async Task<int> LaunchTuiWithAddonFallbackAsync(string? explicitPath) {
 ```
 
 **Entry (`Main`):**
+
 ```cs
 if (args.Length==0 && !Console.IsInputRedirected) return await LaunchTuiWithAddonFallbackAsync(null);
 if (args[0]=="tui" || args[0]=="--tui") return await LaunchTuiWithAddonFallbackAsync(explicitPath);
@@ -118,6 +124,7 @@ if (args[0]=="tui" || args[0]=="--tui") return await LaunchTuiWithAddonFallbackA
 ## 5. Built-in TUI (Spectre.Console, No Node)
 
 **Alt-buffer (no scroll history):**
+
 ```cs
 void EnterAltBuffer() { Console.Write("\x1b[?1049h"); AnsiConsole.Console.Cursor.Hide(); Console.Clear(); DragAcceptFiles(GetConsoleWindow(), true); }
 void LeaveAltBuffer() { DragAcceptFiles(GetConsoleWindow(), false); Console.Write("\x1b[?1049l"); AnsiConsole.Console.Cursor.Show(); }
@@ -129,6 +136,7 @@ SetConsoleMode(hOut, prevOutMode | VIRTUAL_TERMINAL_PROCESSING); // enable ANSI 
 ```
 
 **In-place render (no flicker):**
+
 ```cs
 void Render() {
   try { Console.SetCursorPosition(0,0); } catch { AnsiConsole.Clear(); }
@@ -138,6 +146,7 @@ void Render() {
 ```
 
 **Responsive loop (resize without keystroke):**
+
 ```cs
 while (true) {
   Render();
@@ -153,6 +162,7 @@ while (true) {
 ```
 
 **Fields & navigation:**
+
 ```cs
 string[] CurrentFields = ["Input", "Option", "Provider", "↳ API Key", "↳ Base URL", "Model", "Output", "Drop"];
 bool IsRunActive => _active == CurrentFields.Length; // Run is separate full-width panel below form
@@ -161,6 +171,7 @@ int totalFields = CurrentFields.Length + 1; // + Run
 ```
 
 **File picker (Windows):**
+
 ```cs
 // .csproj: <UseWindowsForms>true</UseWindowsForms> <TargetFramework>net8.0-windows</TargetFramework>
 string? BrowseFileDialog() {
@@ -171,6 +182,7 @@ string? BrowseFileDialog() {
 ```
 
 **Header art with fallback:**
+
 ```cs
 var artLines = File.ReadAllLines("ART.txt").Where(l=>l.Trim().Length>0).Take(7).ToArray();
 int artWidth = artLines.Max(l=>l.Length);
@@ -187,6 +199,7 @@ var headerContent = usePlain ? "[#Accent]APP[/] [dim]subtitle[/]" : string.Join(
 **Files:** `tui/package.json` (`ink@5`, `react@18`, `ink-text-input`, `ink-select-input`, `ink-spinner`), `tui/src/engine.ts`, `tui/src/index.tsx`
 
 **engine.ts — spawn headless:**
+
 ```ts
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -210,6 +223,7 @@ export function runPipeline(args: Args, onEvent:(e:Event)=>void): Promise<number
 ```
 
 **index.tsx — Ink UI (mirrors built-in):**
+
 ```tsx
 import { render, Box, Text, useInput } from "ink";
 import TextInput from "ink-text-input";
@@ -256,11 +270,11 @@ static void Save(AppConfig c) { Directory.CreateDirectory(Path.GetDirectoryName(
 ## 8. Gotchas & Fixes
 
 | Symptom | Cause | Fix |
-|---|---|---|
+| --- | --- | --- |
 | `myapp: command not found` | `bin/` not in `PATH` | `dotnet run -- tui` or `./bin/Release/net8.0/myapp tui` or `dotnet publish` + add to `PATH` |
-| Bell on every key | `ENABLE_PROCESSED_INPUT` beeps on `Tab` | `SetConsoleMode(~PROCESSED|LINE|ECHO)` + `ReadKey(intercept:true)`, swallow `default:` |
+| Bell on every key | `ENABLE_PROCESSED_INPUT` beeps on `Tab` | `SetConsoleMode(~PROCESSED \| LINE \| ECHO)` + `ReadKey(intercept:true)`, swallow`default:` |
 | `[A[A[B` in drop zone | `ENABLE_VIRTUAL_TERMINAL_INPUT` makes arrows → `\x1b[A` | Remove `VIRTUAL_TERMINAL_INPUT` from input mode (keep for output) |
-| `IndexOutOfRange` on `Up` beyond top | `fields[_active]` when `_active==Run` (separate panel) | Guard `IsRunActive` / ` _active < fields.Length` |
+| `IndexOutOfRange` on `Up` beyond top | `fields[_active]` when `_active==Run` (separate panel) | Guard `IsRunActive` / `_active < fields.Length` |
 | Flicker / viewport stuck bottom | `AnsiConsole.Clear()` per key + log height > window | Alt-buffer + `SetCursorPosition(0,0)` + `\x1b[J`, height-limit log `avail = winH - used -4`, collapsed by default, scroll with `Up/Down` when `Logs` active |
 | Right border clipped | `Expand()` + long path > `WindowWidth` | `TruncateMiddle(value, panelWidth-28)`, `panelWidth = min(winW-1,120)` |
 | Header `PLAY` clipped | `artMaxWidth = panelWidth-4` substring | Compute `artWidth`, `requiredWidth=artWidth+6`, `EnsureMinWidth(requiredWidth)` via `SetWindowSize`/`BufferWidth`; fallback to plain `APP` text if `winW < requiredWidth` |

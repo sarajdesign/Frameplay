@@ -1,0 +1,249 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://frameplay.dev/schemas/temporal-evidence-graph-1.0.0.json",
+  "title": "Temporal Evidence Graph",
+  "description": "Versioned, deterministic evidence graph for video animation analysis",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "graph_id",
+    "source",
+    "assets",
+    "nodes",
+    "edges",
+    "coverage"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0",
+      "description": "Schema version for forward compatibility"
+    },
+    "graph_id": {
+      "type": "string",
+      "pattern": "^teg_[a-f0-9]{12}_[a-f0-9]{8}$",
+      "description": "Deterministic ID: teg_<video_hash_prefix>_<config_hash_prefix>"
+    },
+    "source": {
+      "type": "object",
+      "required": ["content_sha256", "duration_s", "display", "timing"],
+      "additionalProperties": false,
+      "properties": {
+        "content_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 of source video file"
+        },
+        "duration_s": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Video duration in seconds"
+        },
+        "display": {
+          "type": "object",
+          "required": ["width", "height", "rotation_degrees"],
+          "additionalProperties": false,
+          "properties": {
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 },
+            "rotation_degrees": { "type": "integer", "minimum": 0, "maximum": 360 }
+          }
+        },
+        "timing": {
+          "type": "object",
+          "required": ["vfr_detected", "timebase"],
+          "additionalProperties": false,
+          "properties": {
+            "vfr_detected": { "type": "boolean" },
+            "timebase": { "type": "string", "const": "pts_normalized_seconds" }
+          }
+        }
+      }
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "path", "sha256", "timestamp_s", "actual_pts_s", "roles", "quality"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^asset_kf_[0-9]{6}$" },
+          "kind": { "type": "string", "const": "keyframe" },
+          "path": { "type": "string" },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "timestamp_s": { "type": "number", "minimum": 0 },
+          "actual_pts_s": { "type": "number", "minimum": 0 },
+          "roles": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["shot_start", "shot_end", "stable", "peak", "checkpoint", "event_peak"] }
+          },
+          "width": { "type": "integer", "minimum": 1 },
+          "height": { "type": "integer", "minimum": 1 },
+          "quality": {
+            "type": "object",
+            "required": ["blur", "exposure", "overall"],
+            "additionalProperties": false,
+            "properties": {
+              "blur": { "type": "number", "minimum": 0, "maximum": 1 },
+              "exposure": { "type": "number", "minimum": 0, "maximum": 1 },
+              "overall": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      },
+      "uniqueItems": true
+    },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "type", "time", "confidence", "evidence_refs"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^(shot|obs|event)_[a-z0-9_]+$" },
+          "type": { "type": "string", "enum": ["shot", "observation", "event_candidate"] },
+          "time": {
+            "type": "object",
+            "required": ["start_s", "end_s"],
+            "additionalProperties": false,
+            "properties": {
+              "start_s": { "type": "number", "minimum": 0 },
+              "end_s": { "type": "number", "minimum": 0 }
+            }
+          },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "evidence_refs": {
+            "type": "array",
+            "items": { "type": "string" },
+            "minItems": 1
+          },
+          "observation_type": {
+            "type": "string",
+            "enum": ["visual_change_interval", "motion_interval", "stable_interval"]
+          },
+          "event_kind": {
+            "type": "string",
+            "enum": [
+              "shot_boundary",
+              "gradual_transition",
+              "visual_transition",
+              "global_view_change",
+              "local_region_change",
+              "small_local_motion",
+              "stable_hold"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": ["observed_pattern", "inference_candidate"]
+          },
+          "measurements": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "mean_flow_magnitude": { "type": "number", "minimum": 0 },
+              "dominant_flow_direction_deg": { "type": "number", "minimum": 0, "maximum": 360 },
+              "changed_area_fraction": { "type": "number", "minimum": 0, "maximum": 1 },
+              "boxes": {
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": { "type": "number", "minimum": 0, "maximum": 1 },
+                  "minItems": 4,
+                  "maxItems": 4
+                }
+              }
+            }
+          },
+          "claims": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kind", "text", "confidence", "evidence_refs"],
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "type": "string", "enum": ["observation", "inference_candidate"] },
+                "text": { "type": "string" },
+                "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+                "requires_visual_review": { "type": "boolean", "default": false },
+                "evidence_refs": {
+                  "type": "array",
+                  "items": { "type": "string" },
+                  "minItems": 1
+                }
+              }
+            }
+          }
+        }
+      },
+      "uniqueItems": true
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["from", "to", "relation"],
+        "additionalProperties": false,
+        "properties": {
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "relation": { "type": "string", "enum": ["contains", "precedes", "overlaps", "supported_by", "derived_from", "same_scene_group"] }
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "required": ["analyzed_time_ranges", "unavailable_time_ranges", "warnings"],
+      "additionalProperties": false,
+      "properties": {
+        "analyzed_time_ranges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["start_s", "end_s"],
+            "additionalProperties": false,
+            "properties": {
+              "start_s": { "type": "number", "minimum": 0 },
+              "end_s": { "type": "number", "minimum": 0 }
+            }
+          }
+        },
+        "unavailable_time_ranges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["start_s", "end_s"],
+            "additionalProperties": false,
+            "properties": {
+              "start_s": { "type": "number", "minimum": 0 },
+              "end_s": { "type": "number", "minimum": 0 }
+            }
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["code", "message"],
+            "additionalProperties": false,
+            "properties": {
+              "code": { "type": "string" },
+              "message": { "type": "string" },
+              "time_range": {
+                "type": "object",
+                "required": ["start_s", "end_s"],
+                "additionalProperties": false,
+                "properties": {
+                  "start_s": { "type": "number", "minimum": 0 },
+                  "end_s": { "type": "number", "minimum": 0 }
+                }
+              },
+              "details": { "type": "object" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
